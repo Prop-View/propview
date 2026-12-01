@@ -44,6 +44,7 @@ script used to verify this.
 
 from __future__ import annotations
 
+import asyncio
 import json
 import atexit
 import logging
@@ -78,6 +79,11 @@ atexit.register(terminate_pool)
 AGENT_NAME = "propview-agent"
 METRICS_PORT = int(os.environ.get("METRICS_PORT", "9090"))
 SIP_DIALED_NUMBER_ATTRIBUTE = "sip.trunkPhoneNumber"
+
+# How long to wait for the SIP caller to show up in the dispatched room.
+# On a real inbound call the job request and the caller's own join race
+# each other, and the job usually wins -- see _await_sip_caller.
+SIP_PARTICIPANT_WAIT_SECONDS = 10.0
 
 
 class TenantResolutionError(RuntimeError):
@@ -115,6 +121,33 @@ def _get_dialed_number(room: rtc.Room) -> str:
     return dialed_number
 
 
+async def _await_sip_caller(ctx: agents.JobContext) -> None:
+    """Block until the SIP caller is actually in the room.
+
+    LiveKit dispatches the job as the inbound call is being set up, not
+    after. On a real call the worker reliably wins that race and finds an
+    empty room, so reading `remote_participants` straight after connect()
+    resolved no tenant and hung up on every caller. (The 2026-10-14
+    dispatch proof never caught this: it joined a synthetic participant
+    *first* and then requested dispatch, so the participant was always
+    already there.)
+
+    `wait_for_participant` returns immediately if the participant has
+    already joined, so this stays correct for that ordering too. The
+    timeout matters -- without one, a call that drops during setup would
+    park a job here indefinitely.
+    """
+    try:
+        await asyncio.wait_for(
+            ctx.wait_for_participant(kind=rtc.ParticipantKind.PARTICIPANT_KIND_SIP),
+            timeout=SIP_PARTICIPANT_WAIT_SECONDS,
+        )
+    except asyncio.TimeoutError as exc:
+        raise TenantResolutionError(
+            f"No SIP caller joined within {SIP_PARTICIPANT_WAIT_SECONDS:.0f}s"
+        ) from exc
+
+
 async def _resolve_tenant_id(ctx: agents.JobContext) -> str:
     if os.environ.get("GEMINI_SESSION_MODE", "live").lower() == "fake":
         if os.environ.get("ENVIRONMENT") != "load":
@@ -131,6 +164,7 @@ async def _resolve_tenant_id(ctx: agents.JobContext) -> str:
     if not DATABASE_URL:
         raise TenantResolutionError("DATABASE_URL is required for inbound tenant resolution")
 
+    await _await_sip_caller(ctx)
     dialed_number = _get_dialed_number(ctx.room)
     tenant_id = await resolve_tenant_by_phone(DATABASE_URL, dialed_number)
     if tenant_id is None:

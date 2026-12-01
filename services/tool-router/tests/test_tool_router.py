@@ -97,19 +97,19 @@ def test_readiness_checks_postgres_and_redis(client):
 def test_search_properties_filters_correctly(client):
     resp = call_tool(client, "search_properties", {"city": "Austin", "property_type": "house", "min_beds": 3, "max_price": 550000})
     assert resp.status_code == 200
-    addresses = {r["address"] for r in resp.json()["result"]}
+    addresses = {r["address"] for r in resp.json()["result"]["results"]}
     assert addresses == {"123 Oak St", "456 Pine Ave"}  # excludes the condo and the $610k house
 
 
 def test_search_properties_amenities_deserialized_as_list(client):
     resp = call_tool(client, "search_properties", {"city": "Austin", "min_price": 519000, "max_price": 521000})
-    result = resp.json()["result"]
+    result = resp.json()["result"]["results"]
     assert result[0]["amenities"] == ["pool"]
 
 
 def test_search_properties_price_is_json_number_not_string(client):
     resp = call_tool(client, "search_properties", {"city": "Austin", "max_price": 550000})
-    for row in resp.json()["result"]:
+    for row in resp.json()["result"]["results"]:
         assert isinstance(row["price"], (int, float))
 
 
@@ -118,20 +118,51 @@ def test_search_properties_rejects_invalid_property_type(client):
     assert resp.status_code == 422
 
 
+def test_empty_search_reports_what_is_actually_available(client):
+    """Six consecutive bare [] responses on a real call led the agent to
+    try six cities while never questioning an impossible property_type.
+    An empty result has to say what *does* exist."""
+    resp = call_tool(client, "search_properties", {"city": "Austin", "property_type": "land"})
+    assert resp.status_code == 200
+    payload = resp.json()["result"]
+    assert payload["results"] == []
+    assert payload["result_count"] == 0
+    inventory = payload["available_inventory"]
+    assert "house" in inventory["property_types"]
+    assert "land" not in inventory["property_types"]
+    assert "Austin" in inventory["cities"]
+
+
+def test_successful_search_carries_no_inventory_hint(client):
+    """The hint is for recovery. Attaching it to every successful search
+    would spend tokens on every turn for nothing."""
+    resp = call_tool(client, "search_properties", {"city": "Austin"})
+    payload = resp.json()["result"]
+    assert payload["result_count"] > 0
+    assert "available_inventory" not in payload
+
+
+def test_commercial_is_a_searchable_property_type(client):
+    """`commercial` rows exist in real data but were absent from the enum,
+    so no property_type filter could ever reach them."""
+    resp = call_tool(client, "search_properties", {"property_type": "commercial"})
+    assert resp.status_code == 200
+
+
 def test_search_properties_sql_injection_attempt_is_inert(client):
     resp = call_tool(client, "search_properties", {"city": "Austin'; DROP TABLE properties; --"})
     assert resp.status_code == 200
-    assert resp.json()["result"] == []  # no city matches that literal string -- injection did not execute
+    assert resp.json()["result"]["results"] == []  # no city matches that literal string -- injection did not execute
 
     # table must still exist and be queryable
     resp2 = call_tool(client, "search_properties", {"city": "Austin"})
     assert resp2.status_code == 200
-    assert len(resp2.json()["result"]) > 0
+    assert len(resp2.json()["result"]["results"]) > 0
 
 
 def test_get_property_details_returns_full_record(client):
     search_resp = call_tool(client, "search_properties", {"city": "Austin", "property_type": "condo"})
-    prop_id = search_resp.json()["result"][0]["id"]
+    prop_id = search_resp.json()["result"]["results"][0]["id"]
 
     detail_resp = call_tool(client, "get_property_details", {"property_id": prop_id})
     assert detail_resp.status_code == 200
@@ -146,7 +177,7 @@ def test_get_property_details_nonexistent_returns_none(client):
 
 def test_get_property_details_respects_tenant_isolation(client):
     search_resp = call_tool(client, "search_properties", {"city": "Austin"})
-    prop_id = search_resp.json()["result"][0]["id"]
+    prop_id = search_resp.json()["result"]["results"][0]["id"]
 
     resp = call_tool(client, "get_property_details", {"property_id": prop_id}, tenant_id="some-other-tenant")
     assert resp.json()["result"] is None
@@ -159,7 +190,11 @@ def test_search_properties_isolated_by_rls_not_just_app_filter(client):
     WHERE tenant_id clause."""
     resp = call_tool(client, "search_properties", {"city": "Austin"}, tenant_id="some-other-tenant")
     assert resp.status_code == 200
-    assert resp.json()["result"] == []
+    payload = resp.json()["result"]
+    assert payload["results"] == []
+    # The empty-result hint must respect RLS too, or it becomes a side
+    # channel leaking one tenant's cities and stock to another.
+    assert payload["available_inventory"] == {"property_types": [], "cities": []}
 
 
 def test_unknown_tool_returns_404(client):

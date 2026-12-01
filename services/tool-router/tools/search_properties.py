@@ -18,7 +18,19 @@ from pydantic import BaseModel, Field
 
 from db import record_to_dict
 
-PropertyType = Literal["house", "condo", "townhouse", "land"]
+# Returns {"results": [...], "result_count": N}, plus "available_inventory"
+# when N is 0. The wrapper (rather than a bare list) exists so an empty
+# search can carry *why* it was empty -- see _available_inventory.
+
+# Must cover every value the `properties` table actually carries, or those
+# rows become unreachable by type: `commercial` was missing, so the 11
+# commercial listings in the seeded dataset could never be filtered to.
+# `land` is kept even though the current seed has none -- an agency that
+# sells plots is a real case, and the enum describes what the schema
+# supports, not what one tenant happens to stock. Making a type the caller
+# asks for *searchable* is this enum's job; telling the agent that nothing
+# of that type exists is the empty-result payload's job.
+PropertyType = Literal["house", "condo", "townhouse", "land", "commercial"]
 PropertyStatus = Literal["active", "pending", "sold", "off_market"]
 
 
@@ -34,7 +46,33 @@ class SearchPropertiesArgs(BaseModel):
     limit: int = Field(10, ge=1, le=50)
 
 
-async def search_properties(connection: asyncpg.Connection, args: SearchPropertiesArgs, tenant_id: str = "default") -> list[dict]:
+async def _available_inventory(connection: asyncpg.Connection, tenant_id: str) -> dict:
+    """What this tenant actually stocks, for an agent that just found nothing.
+
+    An empty `results` list is indistinguishable from "wrong city", "wrong
+    type" and "we carry nothing of the kind" -- on a real call the agent
+    responded to six consecutive empty results by trying six different
+    cities while never questioning a `property_type=land` filter the
+    inventory could never satisfy, and the caller heard six apologies.
+
+    Returned only when a search comes back empty, so a successful search
+    does not pay for this on every turn.
+    """
+    rows = await connection.fetch(
+        """
+        SELECT property_type, city
+        FROM properties
+        WHERE tenant_id = $1 AND status = 'active'
+        """,
+        tenant_id,
+    )
+    return {
+        "property_types": sorted({r["property_type"] for r in rows if r["property_type"]}),
+        "cities": sorted({r["city"] for r in rows if r["city"]}),
+    }
+
+
+async def search_properties(connection: asyncpg.Connection, args: SearchPropertiesArgs, tenant_id: str = "default") -> dict:
     conditions = ["tenant_id = $1", "status = $2"]
     params: list = [tenant_id, args.status]
 
@@ -67,4 +105,9 @@ async def search_properties(connection: asyncpg.Connection, args: SearchProperti
     """
 
     rows = await connection.fetch(query, *params)
-    return [record_to_dict(row) for row in rows]
+    results = [record_to_dict(row) for row in rows]
+    payload: dict = {"results": results, "result_count": len(results)}
+    if not results:
+        # Give the model something to redirect with instead of apologising.
+        payload["available_inventory"] = await _available_inventory(connection, tenant_id)
+    return payload
