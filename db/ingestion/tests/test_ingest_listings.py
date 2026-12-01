@@ -2,7 +2,7 @@
 PROP-302: Tests for the listing ingestion script against real Postgres
 and the real Gemini embeddings API (needs GEMINI_API_KEY).
 
-Run: DATABASE_URL=postgresql://propview_app:devpassword@localhost/propview_dev \
+Run: DATABASE_URL=postgresql://propview_app:devpassword@localhost:5433/propview_dev \
      GEMINI_API_KEY=... python -m pytest tests/ -v
 """
 
@@ -18,7 +18,7 @@ import pytest_asyncio
 
 from ingest_listings import chunk_text, ingest_directory
 
-DATABASE_URL = os.environ.get("DATABASE_URL", "postgresql://propview_app:devpassword@localhost/propview_dev")
+DATABASE_URL = os.environ.get("DATABASE_URL", "postgresql://propview_app:devpassword@localhost:5433/propview_dev")
 TEST_TENANT = "test-ingestion"
 
 

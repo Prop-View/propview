@@ -1,7 +1,7 @@
 """
 PROP-602: Tenant Admin API tests against real Postgres.
 
-Run: DATABASE_URL=postgresql://propview_app:devpassword@localhost/propview_dev \
+Run: DATABASE_URL=postgresql://propview_app:devpassword@localhost:5433/propview_dev \
      ENCRYPTION_KEY=<fernet key> python -m pytest tests/ -v
 """
 
@@ -11,7 +11,7 @@ import uuid
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
-os.environ.setdefault("DATABASE_URL", "postgresql://propview_app:devpassword@localhost/propview_dev")
+os.environ.setdefault("DATABASE_URL", "postgresql://propview_app:devpassword@localhost:5433/propview_dev")
 os.environ.setdefault("ENCRYPTION_KEY", "FG6ZzLBZnosF1kPSMHKpkDwpdPrinkzVBQ5I9CdMHEE=")  # test-only key
 os.environ.setdefault("PLATFORM_OPERATOR_TOKEN", "test-platform-token")
 # High enough that this file's own functional tests (which all share

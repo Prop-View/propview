@@ -28,7 +28,7 @@ from tenant_settings import get_tenant_call_settings
 # a Dockerized instance sharing a machine with an unrelated native
 # Postgres install already listening on 5432). Found by actually running
 # this suite against a Docker Postgres on port 5433.
-DATABASE_URL = os.environ.get("DATABASE_URL", "postgresql://propview_app:devpassword@localhost/propview_dev")
+DATABASE_URL = os.environ.get("DATABASE_URL", "postgresql://propview_app:devpassword@localhost:5433/propview_dev")
 
 
 def unique_tenant_id() -> str:

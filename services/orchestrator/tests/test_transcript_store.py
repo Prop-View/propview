@@ -22,7 +22,7 @@ from transcript_store import save_interaction
 # os.environ.get, not a hardcoded literal -- see test_tenant_branding.py's
 # identical comment. Same bug, same fix: this used to ignore DATABASE_URL
 # entirely and always hit the default port 5432.
-DATABASE_URL = os.environ.get("DATABASE_URL", "postgresql://propview_app:devpassword@localhost/propview_dev")
+DATABASE_URL = os.environ.get("DATABASE_URL", "postgresql://propview_app:devpassword@localhost:5433/propview_dev")
 TENANT_ID = "default"
 
 

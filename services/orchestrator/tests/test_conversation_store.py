@@ -24,7 +24,7 @@ from db import tenant_connection
 from mask_existing_conversation_pii import mask_existing_conversation_data
 
 DATABASE_URL = os.environ.get(
-    "DATABASE_URL", "postgresql://propview_app:devpassword@localhost/propview_dev"
+    "DATABASE_URL", "postgresql://propview_app:devpassword@localhost:5433/propview_dev"
 )
 TENANT_ID = "default"
 

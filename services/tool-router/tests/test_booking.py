@@ -6,7 +6,7 @@ environment (see calendar_client.py / sms_dispatch.py docstrings). Seeds
 a tenant_settings row with real Fernet-encrypted (fake) credentials, the
 same round trip ../admin-api/main.py's PUT endpoint produces.
 
-Run: DATABASE_URL=postgresql://propview_app:devpassword@localhost/propview_dev \
+Run: DATABASE_URL=postgresql://propview_app:devpassword@localhost:5433/propview_dev \
      ENCRYPTION_KEY=<fernet key> REDIS_URL=redis://localhost:6379 \
      python -m pytest tests/test_booking.py -v
 """
@@ -26,7 +26,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 sys.path.append(str(Path(__file__).resolve().parent.parent.parent / "admin-api"))
 sys.path.append(str(Path(__file__).resolve().parent.parent.parent / "scheduling"))
 
-os.environ.setdefault("DATABASE_URL", "postgresql://propview_app:devpassword@localhost/propview_dev")
+os.environ.setdefault("DATABASE_URL", "postgresql://propview_app:devpassword@localhost:5433/propview_dev")
 os.environ.setdefault("ENCRYPTION_KEY", "FG6ZzLBZnosF1kPSMHKpkDwpdPrinkzVBQ5I9CdMHEE=")  # test-only key
 os.environ.setdefault("REDIS_URL", "redis://localhost:6379")
 os.environ.setdefault("TWILIO_ACCOUNT_SID", "AC_test")
