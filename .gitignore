@@ -25,5 +25,11 @@ dump.rdb
 *.tfvars
 *.tfvars.json
 
-#claude
+# claude
 CLAUDE.md
+
+# envs
+infra/telephony/provisioning/.env.bak
+# Local run logs from the background worker / tool router
+.worker.log
+.toolrouter.log

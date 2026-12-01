@@ -121,3 +121,71 @@ rejects a `broker_transfer_number` that resolves to an active tenant DID,
 because transferring a caller into the agent's own inbound number drops
 them back into the AI. Human handoff needs a second line — and if that
 line unconditionally forwards to this DID, it loops anyway.
+
+## Dialing the DID from outside the US (softphone test path)
+
+Set up 2026-12-01, because the DID has to be testable from India without
+international carrier charges.
+
+A SIP softphone registers to a **Twilio SIP Domain** over the internet and
+places a call that Twilio originates from its own US infrastructure. The
+call then reaches the DID exactly like any PSTN call would, so this
+exercises the real path — Twilio origination -> LiveKit inbound trunk ->
+dispatch rule -> worker — not a shortcut around it.
+
+```
+Zoiper (Android, anywhere)
+   │  SIP REGISTER + INVITE over the internet
+   ▼
+propview-dev-<suffix>.sip.twilio.com        (Twilio SIP Domain)
+   │  voice_url returns <Dial callerId="+1737…">+1737…</Dial>
+   ▼
+Twilio PSTN  ──►  +1 737 234 9908  ──►  Elastic SIP Trunk origination
+                                            │
+                                            ▼
+                                   LiveKit ST_Pb6iJp9Gr4h7
+                                            │
+                                   SDR_NRodiwGcDJPw -> propview-agent
+```
+
+### What exists
+
+| Resource | Where |
+|---|---|
+| SIP Domain + SID | `TWILIO_SIP_DOMAIN` / `TWILIO_SIP_DOMAIN_SID` in this directory's `.env` |
+| Credential list | `TWILIO_SIP_CREDENTIAL_LIST_SID` |
+| Softphone login | `TWILIO_SIP_USERNAME` / `TWILIO_SIP_PASSWORD` |
+
+All of it was created through the REST API — `client.sip.credential_lists`,
+`client.sip.domains`, and the two credential-list mappings
+(`auth.calls` **and** `auth.registrations`). Both mappings are required:
+the first authenticates outbound calls, the second authenticates REGISTER.
+A domain with only the calls mapping accepts no softphone registration.
+
+### Two non-obvious choices
+
+**The TwiML is served by `twimlets.com/echo`, not a TwiML Bin.** TwiML Bins
+are a Console feature with no public REST API, so using one would have made
+this a manual step. `twimlets.com` is Twilio's own long-standing echo
+service: you pass URL-encoded TwiML in the query string and it returns it
+verbatim. Verified responding before use. If it ever goes away, replace
+`voice_url` with a TwiML Bin or a Twilio Function returning the same
+`<Dial>`.
+
+**`callerId` is the DID itself.** Dialing PSTN from a SIP domain requires a
+caller ID that is a Twilio number on the account or a verified number, and
+this account owns exactly one number. The consequence is cosmetic but
+confusing if unexpected: the agent sees the call as coming *from* its own
+number, so captured lead phone numbers during softphone tests are not real
+caller IDs. Verifying a personal number as a Twilio caller ID would fix
+that if a test ever needs a realistic `from`.
+
+Because the TwiML is static, **whatever digits the softphone dials, the call
+lands on the DID.** Dial the real number anyway so the test matches what a
+caller would do.
+
+### Costs
+
+Roughly $0.014/min outbound plus $0.0085/min inbound — about **$0.023/min**,
+billed on both legs because the call leaves and re-enters Twilio. A
+ten-minute test session is a few cents.
