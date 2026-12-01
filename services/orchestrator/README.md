@@ -131,18 +131,74 @@ tracked alongside `_agent_speaking` for this).
 
 Clips are pre-recorded (`filler_audio/*.wav`, 24kHz mono PCM16, matching
 `GEMINI_OUTPUT_RATE_HZ` — no resampling needed), not generated live: TTS
-on the fly would itself take real time, defeating the purpose. **Known
-limitation**: the filler voice (macOS `say`, en-US) is audibly a
-different speaker from Gemini's own TTS voice — acceptable for masking a
-~1s DB query, but a production system would want these generated via the
-same voice/engine Gemini uses instead.
+on the fly would itself take real time, defeating the purpose.
+
+### Two clip sets
+
+Filename prefix selects the set, because the two are played at different
+moments and must say different things:
+
+| Prefix | Played when | Delay | May say |
+|---|---|---|---|
+| `tool_` | a tool call is running long | `DEFAULT_FILLER_DELAY_SECONDS` (0.5s) | "let me check that" — the turn has already begun, so committing to an action is honest |
+| `ack_` | Gemini has not started responding **at all** | `DEFAULT_ACK_DELAY_SECONDS` (1.2s) | only "mm-hmm" / "okay" — nothing is known yet about the answer, or even whether a tool is involved, so anything promising an action could turn out to be a lie |
+
+The `ack_` set closes a gap the tool filler never covered. `tool_` audio
+only ever masks latency *inside* a turn the agent has already started
+speaking; the silences a caller actually notices come before that, in
+Gemini's own time-to-first-audio — measured on real calls at 594ms at
+best and 8.8s at worst (see §18 of the repo root's working notes). To a
+caller, several seconds of nothing is indistinguishable from a dropped
+call, and they start talking over the answer when it finally arrives.
+
+`_start_ack_filler` arms on the caller's `finished` transcript marker —
+the same signal the Fair Housing filter already trusts for "this
+utterance is complete". That costs a server round trip, so the clip
+lands later than a purely local detector would manage; it is used
+because it is the signal that already exists, and it still beats the
+silence. Worth revisiting if the VAP sidecar grows a trustworthy
+speech-*offset* event. It is disarmed by the first real audio frame, by
+a tool call taking over with its own set, by barge-in (reactive or
+predictive), or by Fair Housing enforcement — so a fast turn plays
+nothing at all, and only one filler is ever armed on the AudioSource.
+
+### Regenerating the clips
+
+`generate_filler_clips.py` produces both sets in the call's own prebuilt
+Gemini voice via a one-shot `send_text()` turn per phrase:
+
+```bash
+cd services/orchestrator
+python generate_filler_clips.py            # uses $GEMINI_VOICE_NAME
+python generate_filler_clips.py --kind ack
+```
+
+Re-run it whenever `GEMINI_VOICE_NAME` changes. It refuses to run against
+Gemini's unnamed default voice, so the clips provably match the call.
+
+The voice match used to be a documented non-issue — the original clips
+were macOS `say`, audibly a different speaker, which was tolerable for
+masking a ~1s DB query mid-turn. It stops being tolerable for `ack_`:
+a stranger's voice answering you, then the real agent taking over, is
+worse than the silence it replaced.
 
 **Verified live** 2026-09-04 (`tests/test_vocal_filler_live.py`) against
 a real LiveKit server: a fake tool call sleeping 1.5s produced real
 filler audio frames on the caller's subscribed track (150 received,
 `filler_played: true` in the structured log), cut off once the fake tool
-result resolved. `tests/test_vocal_filler.py` covers the
-play/no-play/cancel logic in isolation with fakes (3/3 passing).
+result resolved. That run predates the `ack_` set, which has **not** yet
+been exercised against a real call.
+
+**Regenerated 2026-12-01** in `Charon` against `gemini-3.8-live`, all 8
+clips. Contents verified by transcribing each WAV back: 7/8 matched the
+intended phrase exactly. `ack_2.wav` ("Okay.", 0.40s) transcribed as
+"It's entirely made up" — treated as a transcriber hallucination on
+sub-second audio rather than a bad clip, since five words cannot fit in
+0.40s, but it is the one clip to spot-check by ear.
+
+`tests/test_vocal_filler.py` (8/8) covers play/no-play/cancel and the
+two-set loading; `tests/test_ack_filler.py` (6/6) covers the ack's
+arm/disarm lifecycle on the orchestrator.
 
 ## Fair Housing enforcement (PROP-505)
 

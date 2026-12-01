@@ -42,7 +42,7 @@ from session_store import SessionStore
 from telemetry import CallTelemetry, log_event
 from tool_client import ToolRouterClient
 from transcript_store import save_interaction
-from vocal_filler import VocalFillerPlayer
+from vocal_filler import ACK_PREFIX, VocalFillerPlayer
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "vap-sidecar"))
 from vap_processor import SpeechActivityDetector  # noqa: E402
@@ -84,6 +84,14 @@ TRANSFER_TO_HUMAN_TOOL = genai_types.FunctionDeclaration(
 )
 DEFAULT_FILLER_DELAY_SECONDS = 0.5  # plan's threshold for "tool calls expected to exceed 500ms"
 
+# How long to let a caller sit in total silence after they stop speaking
+# before playing a short acknowledgement. Deliberately looser than the
+# tool-call threshold above: this fires on *every* turn, so a value too
+# low makes the agent interject over its own fast replies. Measured
+# first-audio latency on gemini-3.8-live runs ~0.6s at best, so 1.2s only
+# triggers on turns that are genuinely slower than usual.
+DEFAULT_ACK_DELAY_SECONDS = 1.2
+
 
 def build_gemini_tools(remote_tools: list[genai_types.Tool]) -> list[genai_types.Tool]:
     """Merges the Tool Router's remote tool schemas with locally-dispatched
@@ -118,6 +126,7 @@ class CallOrchestrator:
         tenant_id: str = "default",
         vad_detector: SpeechActivityDetector | None = None,
         filler_delay_seconds: float = DEFAULT_FILLER_DELAY_SECONDS,
+        ack_delay_seconds: float = DEFAULT_ACK_DELAY_SECONDS,
         lk_api: api.LiveKitAPI | None = None,
         broker_phone_number: str | None = None,
         sms_sender_number: str | None = None,
@@ -138,6 +147,7 @@ class CallOrchestrator:
         self._database_url = database_url
         self._tenant_id = tenant_id
         self._filler_delay_seconds = filler_delay_seconds
+        self._ack_delay_seconds = ack_delay_seconds
         # PROP-503/504: both None disables transfer entirely -- transfer_to_human_agent
         # replies with an error to Gemini rather than raising, so a call
         # without transfer configured still degrades gracefully.
@@ -177,6 +187,11 @@ class CallOrchestrator:
         # drops already-captured frames, it doesn't stop the filler's
         # capture loop from refilling the queue with the rest of the clip.
         self._active_filler: VocalFillerPlayer | None = None
+        # Set while an ack_* clip is bridging the silence between the
+        # caller finishing their sentence and Gemini starting to answer.
+        # Kept separate from _active_filler so the tool-call filler's own
+        # lifecycle (which owns that slot) stays exactly as it was.
+        self._ack_filler: VocalFillerPlayer | None = None
         self._fair_housing_response_task: asyncio.Task | None = None
         self._suppress_gemini_audio = False
         # PROP-402: who's calling, and which lead row this call has already
@@ -335,6 +350,9 @@ class CallOrchestrator:
             if isinstance(event, AudioChunk):
                 if self._suppress_gemini_audio:
                     continue
+                # Gemini is speaking for real now -- the ack was only ever
+                # a bridge across the silence before this moment.
+                self._stop_ack_filler()
                 latency_ms = self._telemetry.record_response_audio()
                 if self._health_monitor is not None:
                     self._health_monitor.record_response_latency(latency_ms)
@@ -369,9 +387,14 @@ class CallOrchestrator:
                 self._cancel_fair_housing_response()
                 self._publish_source.clear_queue()
                 self._flush_transcript_buffer("agent", interrupted=True)
+                self._stop_ack_filler()
                 if self._active_filler is not None:
                     self._tasks.append(asyncio.create_task(self._active_filler.stop()))
             elif isinstance(event, ToolCallRequest):
+                # The tool_* set is the correct filler for this wait, and
+                # _handle_tool_call starts it -- drop the generic ack so
+                # the two can never overlap on the same AudioSource.
+                self._stop_ack_filler()
                 await self._handle_tool_call(event)
             elif isinstance(event, TranscriptChunk):
                 self._record_transcript_chunk(event)
@@ -383,6 +406,10 @@ class CallOrchestrator:
         (reactive) Interrupted event, which only arrives after Gemini has
         itself processed enough caller audio to recognize the interruption.
         This is what gets barge-in under the plan's 80ms target."""
+        # Unconditional and ahead of the early return below: a caller who
+        # keeps talking past their own transcript's `finished` marker must
+        # kill a pending ack, and that case does not set _agent_speaking.
+        self._stop_ack_filler()
         if not self._agent_speaking:
             return  # caller speaking during their own turn, not an interruption
         logger.info("VAP predicted caller speech onset during agent playback -- clearing playout queue")
@@ -414,6 +441,53 @@ class CallOrchestrator:
                 redirect = check_fair_housing(completed_text)
                 if redirect is not None:
                     self._start_fair_housing_response(redirect)
+                    return  # the redirect is the response; an ack on top of it would double-speak
+                self._start_ack_filler()
+
+    def _start_ack_filler(self) -> None:
+        """Bridge the gap between the caller finishing a sentence and
+        Gemini producing its first audio frame.
+
+        The tool-call filler only ever covers latency *inside* a turn the
+        agent has already begun. The longest silences a caller actually
+        notices are before that: Gemini's own time-to-first-audio, which
+        on a bad turn has been measured at several seconds with nothing
+        audible at all. To a caller that is indistinguishable from a
+        dropped call, and they talk over the answer when it finally
+        arrives.
+
+        Fires on the caller's `finished` transcript marker rather than on
+        VAP speech-offset, because that marker is the same signal the
+        Fair Housing filter already trusts for "the caller's utterance is
+        complete". It costs a server round trip, so the clip lands a
+        little later than a purely local detector would manage -- but it
+        is the signal that already exists, and it is strictly better than
+        the silence it replaces. Worth revisiting if VAP grows a
+        trustworthy offset event.
+
+        Cancelled by the first real audio frame, by a tool call taking
+        over with its own clip set, by barge-in, or by Fair Housing
+        enforcement -- so a fast turn plays nothing at all.
+        """
+        if self._publish_source is None:
+            return
+        self._stop_ack_filler()  # never let two overlap on one AudioSource
+        ack = VocalFillerPlayer(
+            self._publish_source,
+            delay_seconds=self._ack_delay_seconds,
+            prefix=ACK_PREFIX,
+        )
+        ack.start()
+        self._ack_filler = ack
+
+    def _stop_ack_filler(self) -> None:
+        """Idempotent -- every cancel path calls it without checking, and
+        several of them can fire for the same turn."""
+        ack = self._ack_filler
+        if ack is None:
+            return
+        self._ack_filler = None
+        self._tasks.append(asyncio.create_task(ack.stop()))
 
     def _start_fair_housing_response(self, response: str) -> None:
         if self._fair_housing_response_task is not None and not self._fair_housing_response_task.done():
@@ -426,6 +500,7 @@ class CallOrchestrator:
         self._agent_speaking = True
         self._publish_source.clear_queue()
         self._flush_transcript_buffer("agent", interrupted=True)
+        self._stop_ack_filler()
         if self._active_filler is not None:
             self._tasks.append(asyncio.create_task(self._active_filler.stop()))
             self._active_filler = None

@@ -54,13 +54,31 @@ async def test_only_finished_caller_transcript_can_trigger_redirect(orchestrator
     await asyncio.gather(*orchestrator._tasks)
 
 
-def test_non_steering_caller_question_does_not_trigger_redirect(orchestrator: CallOrchestrator) -> None:
+@pytest.mark.asyncio
+async def test_non_steering_caller_question_does_not_trigger_redirect(orchestrator: CallOrchestrator) -> None:
+    # Async because an ordinary caller turn now arms the ack filler, which
+    # schedules a task -- _record_transcript_chunk is sync but is only ever
+    # called from inside the event loop in production.
     orchestrator._record_transcript_chunk(
         TranscriptChunk(speaker="caller", text="Is there a church nearby?", finished=True)
     )
 
     orchestrator._publish_source.clear_queue.assert_not_called()
     assert orchestrator._fair_housing_response_task is None
+    assert orchestrator._ack_filler is not None  # a normal turn gets the latency bridge
+    orchestrator._stop_ack_filler()
+
+
+@pytest.mark.asyncio
+async def test_steering_question_does_not_also_arm_the_ack_filler(orchestrator: CallOrchestrator) -> None:
+    """The redirect *is* the response. Arming an ack on top of it would
+    queue a second voice behind the compliant audio."""
+    orchestrator._record_transcript_chunk(
+        TranscriptChunk(speaker="caller", text="Are the local residents mostly white?", finished=True)
+    )
+
+    assert orchestrator._fair_housing_response_task is not None
+    assert orchestrator._ack_filler is None
 
 
 @pytest.mark.asyncio

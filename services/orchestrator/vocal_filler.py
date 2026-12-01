@@ -17,14 +17,19 @@ PCM16 WAV (matching `orchestrator.py`'s `GEMINI_OUTPUT_RATE_HZ`) so they
 capture directly onto the same `AudioSource` Gemini's own audio uses, no
 resampling needed.
 
-Known limitation: these fillers are a different (macOS `say`, en-US)
-voice from Gemini's own TTS voice -- noticeably not the same speaker.
-Acceptable for masking a ~1s DB query; a production system would instead
-generate these once via the same TTS engine/voice Gemini uses, or ask
-Gemini itself to pre-record a persona-matched set. Not done here since
-that requires either a separate TTS API integration or reverse-engineering
-Gemini Live's voice output outside the live session, both bigger scope
-than this task.
+Two clip sets, distinguished by filename prefix, because they are played
+at different moments and must say different things:
+
+* ``tool_*`` -- a tool call is running long. The agent has already begun
+  its turn, so these can commit to an action ("let me check that").
+* ``ack_*``  -- Gemini has not started responding at all yet. Nothing is
+  known about the answer, or even whether a tool is involved, so these
+  are pure acknowledgements ("mm-hmm", "okay"). A clip promising an
+  action here would be a lie if Gemini comes back with a question.
+
+Both sets are generated in the call's own Gemini voice by
+``generate_filler_clips.py`` -- see that script for why matching the
+voice matters more for ``ack_*`` than it ever did for ``tool_*``.
 """
 
 from __future__ import annotations
@@ -45,12 +50,15 @@ FRAME_MS = 20
 SAMPLES_PER_FRAME = SAMPLE_RATE_HZ * FRAME_MS // 1000
 BYTES_PER_FRAME = SAMPLES_PER_FRAME * 2  # 16-bit mono
 
-_filler_clips_cache: list[bytes] | None = None
+TOOL_PREFIX = "tool_"
+ACK_PREFIX = "ack_"
+
+_filler_clips_cache: dict[str, list[bytes]] = {}
 
 
-def _load_filler_clips() -> list[bytes]:
+def _load_filler_clips(prefix: str) -> list[bytes]:
     clips = []
-    for path in sorted(FILLER_DIR.glob("*.wav")):
+    for path in sorted(FILLER_DIR.glob(f"{prefix}*.wav")):
         with wave.open(str(path), "rb") as w:
             if (w.getframerate(), w.getnchannels(), w.getsampwidth()) != (SAMPLE_RATE_HZ, 1, 2):
                 logger.warning("Skipping %s -- not 24kHz mono 16-bit PCM", path.name)
@@ -59,13 +67,17 @@ def _load_filler_clips() -> list[bytes]:
     return clips
 
 
-def _get_filler_clips() -> list[bytes]:
-    global _filler_clips_cache
-    if _filler_clips_cache is None:
-        _filler_clips_cache = _load_filler_clips()
-        if not _filler_clips_cache:
-            logger.warning("No filler clips found in %s -- vocal filler disabled", FILLER_DIR)
-    return _filler_clips_cache
+def _get_filler_clips(prefix: str) -> list[bytes]:
+    if prefix not in _filler_clips_cache:
+        clips = _load_filler_clips(prefix)
+        if not clips:
+            logger.warning(
+                "No %s*.wav clips in %s -- that filler is disabled. Run generate_filler_clips.py.",
+                prefix,
+                FILLER_DIR,
+            )
+        _filler_clips_cache[prefix] = clips
+    return _filler_clips_cache[prefix]
 
 
 class VocalFillerPlayer:
@@ -75,9 +87,15 @@ class VocalFillerPlayer:
     moment a real result is ready, so a fast (<500ms) tool call never
     triggers filler speech at all."""
 
-    def __init__(self, publish_source: rtc.AudioSource, delay_seconds: float = 0.5):
+    def __init__(
+        self,
+        publish_source: rtc.AudioSource,
+        delay_seconds: float = 0.5,
+        prefix: str = TOOL_PREFIX,
+    ):
         self._publish_source = publish_source
         self._delay_seconds = delay_seconds
+        self._prefix = prefix
         self._task: asyncio.Task | None = None
         self.played = False  # set True once a clip actually starts playing -- observability/testing hook
 
@@ -86,12 +104,12 @@ class VocalFillerPlayer:
 
     async def _wait_then_play(self) -> None:
         await asyncio.sleep(self._delay_seconds)
-        clips = _get_filler_clips()
+        clips = _get_filler_clips(self._prefix)
         if not clips:
             return
         self.played = True
         clip = random.choice(clips)
-        logger.info("Tool call exceeded %.1fs -- playing filler audio", self._delay_seconds)
+        logger.info("Silence exceeded %.1fs -- playing %s filler audio", self._delay_seconds, self._prefix)
         for i in range(0, len(clip), BYTES_PER_FRAME):
             chunk = clip[i : i + BYTES_PER_FRAME]
             if len(chunk) < BYTES_PER_FRAME:
