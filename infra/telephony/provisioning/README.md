@@ -65,3 +65,59 @@ would risk the exact orphaned-number failure mode `provision_sip_trunk.py`
 already warns about (a purchased, billed number with no trunk able to
 attach to it on a trial account). Wait for funding, then run the full
 script in one pass.
+
+## Provisioned 2026-12-01 (first real Twilio DID)
+
+Trust Hub KYC approved, so `provision_sip_trunk.py` ran for real against a
+funded account (`type: Full`, $21.15 balance beforehand). Results:
+
+| Thing | Value |
+|---|---|
+| DID | `+1 737 234 9908` (Austin) |
+| Phone number SID | `PN2eae31d2e02cb1c836e311280cb4bf75` |
+| Twilio SIP trunk | `TKb9e9366f93e3e99d66b0d04de9984cd9` (`propview-voice-agent`) |
+| Origination URL | `sip:5wc19gnlaiu.sip.livekit.cloud;transport=tcp` |
+| LiveKit inbound trunk | `ST_Pb6iJp9Gr4h7` (`twilio-propview-trunk`) |
+| LiveKit dispatch rule | `SDR_NRodiwGcDJPw`, now scoped to both `PN_PPN_Fj5zcEpctvTx` and `ST_Pb6iJp9Gr4h7` |
+
+737 rather than 512: **512, 214 and 972 all had zero available inventory**
+at purchase time — not an SMS-filter artifact, zero voice-capable numbers
+at all. Only 737 (Austin overlay) and 469 (Dallas overlay) had stock, and
+Austin metro is the larger share of seeded inventory (143 of 271
+properties vs 128). Toll-free was rejected deliberately: 855/877 numbers
+are frequently unreachable from international carriers, and the number
+has to be dialable from outside the US for testing.
+
+### Two gotchas from this run
+
+**`LIVEKIT_SIP_ORIGINATION_URI` must be quoted if `.env` is ever
+`source`d.** The value contains `;transport=tcp`, and `;` is a command
+separator in sh — sourcing it unquoted assigns only
+`sip:...sip.livekit.cloud` and silently drops the transport parameter,
+leaving Twilio to default to UDP. That happened on this run and was
+repaired through the API afterwards. `provision_sip_trunk.py` itself reads
+the value via `os.environ` and is fine; the hazard is purely in how the
+file gets loaded. Keep the quotes.
+
+**`infra/livekit/inbound-trunk.json` carries no `auth_username` /
+`auth_password`.** The placeholders that used to be there were for the
+TwiML Bin path. Twilio Elastic SIP Trunking does **not** authenticate on
+*origination* (Twilio -> LiveKit) — LiveKit matches the inbound trunk on
+the dialed number instead. Setting credentials here would make LiveKit
+challenge a call Twilio never answers, failing every inbound call with a
+401.
+
+### Known hardening gap
+
+`allowed_addresses` is empty, so the inbound trunk accepts SIP for this
+number from any source that can reach the LiveKit SIP host. Restricting
+it to Twilio's published origination IP ranges is the right production
+move; left open for the first test calls.
+
+### Not covered by this number
+
+It cannot also be the human-transfer target. `PUT /admin/tenants/{id}/settings`
+rejects a `broker_transfer_number` that resolves to an active tenant DID,
+because transferring a caller into the agent's own inbound number drops
+them back into the AI. Human handoff needs a second line — and if that
+line unconditionally forwards to this DID, it loops anyway.
