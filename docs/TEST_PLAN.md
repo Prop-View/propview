@@ -80,8 +80,25 @@ A clean exit is the whole assertion. Run it after touching any import, any
 ## Tier 3 — local end-to-end over WebRTC, ~10 minutes, no telephony cost
 
 Browser client into a room the manual entrypoint bridges to Gemini. Proves
-the whole pipeline except SIP and transfer, at zero per-minute cost.
-Procedure is in the repo root working notes §18.
+the whole pipeline except SIP and transfer, at zero per-minute cost. Uses
+`main.py` (one room, by hand) -- not `worker.py`, which only activates on a
+dispatched SIP call.
+
+```bash
+# terminal 1
+cd services/tool-router && python -u -m uvicorn main:app --port 8000
+
+# terminal 2 -- pick any room name
+cd services/orchestrator && python main.py test-room-1
+
+# terminal 3 -- PowerShell env-loader, then join as a browser participant
+Get-Content services\orchestrator\.env | ForEach-Object { if ($_ -match '^\s*([A-Z_][A-Z0-9_]*)\s*=\s*(.*)$') { Set-Item -Path "env:$($matches[1])" -Value $matches[2].Trim() } }
+lk token create --room test-room-1 --identity tester --join --open meet --valid-for 1h
+```
+
+The `lk token create ... --open meet` command opens LiveKit's web client in
+your browser and connects your mic directly -- talk to the agent, no phone
+involved. First proven 2026-11-26 (working notes §18).
 
 Exercises: real speech in, Gemini reasoning, real DB-backed tool calls,
 real speech out, barge-in, tool-failure recovery.
@@ -138,6 +155,16 @@ SELECT tool_name, input_params, error, latency_ms FROM tool_invocations
 Plus the worker log for `Dispatched into room ... for tenant`, and Twilio's
 call log for the SIP legs.
 
+**Finding `<room>`**: for a real SIP call, copy the exact string from the
+worker's own `Dispatched into room 'call-_...' for tenant '...'` log line.
+For a Tier 3 browser test it is whatever name you passed to `main.py`. With
+neither handy, the most recent call needs no room name at all:
+
+```sql
+SELECT DISTINCT call_id, min(created_at) FROM conversation_turns
+ GROUP BY call_id ORDER BY min(created_at) DESC LIMIT 5;
+```
+
 **Read the arguments, not just the status codes.** Every failed search in the
 2026-12-01 call returned HTTP 200. The defect was in `{'property_type':
 'land'}`, which no status code would ever have shown.
@@ -155,9 +182,27 @@ produced 2, 1 and 0 `search_properties` calls.
 
 ## Tier 6 — load
 
-`tests/load/locustfile.py` tests LiveKit's room/media capacity at "tens, not
-50–200" concurrent connections, with **no Gemini session in the loop**. It is
-not the full-pipeline load test, and should not be quoted as one.
+**Not a direct `python locustfile.py` run** -- it needs its own stack,
+separate from the two dev containers every other tier uses, per
+`tests/load/README.md`:
+
+```bash
+# 1. its own Locust dependencies -- not in the main venv
+cd tests/load && uv pip sync requirements.lock
+
+# 2. a separate docker compose stack with a deterministic fake Gemini
+#    session (no real Gemini/Twilio/Calendar calls)
+cd ../.. && GEMINI_SESSION_MODE=fake ENVIRONMENT=load ENABLE_PREDICTIVE_BARGE_IN=false docker compose up --scale worker=10
+
+# 3. then, from tests/load, the actual load run
+cd tests/load && locust -f locustfile.py --headless -u 50 -r 5 --run-time 5m --csv=results-50
+```
+
+Tests LiveKit's room/media capacity at "tens, not 50–200" concurrent
+connections, with **no real Gemini session in the loop**. It is not the
+full-pipeline load test Phase 6 specifies, and should not be quoted as one.
+Lowest priority of the six tiers -- skip until concurrency is the actual
+question.
 
 ---
 
