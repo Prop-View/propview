@@ -34,11 +34,14 @@ voice matters more for ``ack_*`` than it ever did for ``tool_*``.
 
 from __future__ import annotations
 
+import array
 import asyncio
 import logging
 import random
+import sys
 import wave
 from pathlib import Path
+from typing import Callable
 
 from livekit import rtc
 
@@ -52,6 +55,23 @@ BYTES_PER_FRAME = SAMPLES_PER_FRAME * 2  # 16-bit mono
 
 TOOL_PREFIX = "tool_"
 ACK_PREFIX = "ack_"
+
+
+def _apply_gain(pcm: bytes, gain: float) -> bytes:
+    """Scale PCM16 amplitude. Used to tuck a backchannel cue *under* a
+    caller who is still talking: at full volume "mm-hmm" reads as the
+    agent trying to take the turn, which is the opposite of the point."""
+    if gain >= 1.0:
+        return pcm
+    samples = array.array("h")
+    samples.frombytes(pcm)
+    if sys.byteorder == "big":
+        samples.byteswap()
+    for i, sample in enumerate(samples):
+        samples[i] = max(-32768, min(32767, int(sample * gain)))
+    if sys.byteorder == "big":
+        samples.byteswap()
+    return samples.tobytes()
 
 _filler_clips_cache: dict[str, list[bytes]] = {}
 
@@ -92,10 +112,17 @@ class VocalFillerPlayer:
         publish_source: rtc.AudioSource,
         delay_seconds: float = 0.5,
         prefix: str = TOOL_PREFIX,
+        gain: float = 1.0,
+        should_play: Callable[[], bool] | None = None,
     ):
         self._publish_source = publish_source
         self._delay_seconds = delay_seconds
         self._prefix = prefix
+        self._gain = gain
+        # Re-checked *after* the delay, not before it: whether playing is
+        # still the right thing can change during the wait (the agent
+        # started speaking, the turn moved on).
+        self._should_play = should_play
         self._task: asyncio.Task | None = None
         # Set True only once a frame has actually been accepted by the
         # AudioSource -- not merely when the delay elapsed. Callers use it
@@ -110,10 +137,12 @@ class VocalFillerPlayer:
 
     async def _wait_then_play(self) -> None:
         await asyncio.sleep(self._delay_seconds)
+        if self._should_play is not None and not self._should_play():
+            return
         clips = _get_filler_clips(self._prefix)
         if not clips:
             return
-        clip = random.choice(clips)
+        clip = _apply_gain(random.choice(clips), self._gain)
         logger.info("Silence exceeded %.1fs -- playing %s filler audio", self._delay_seconds, self._prefix)
         for i in range(0, len(clip), BYTES_PER_FRAME):
             chunk = clip[i : i + BYTES_PER_FRAME]

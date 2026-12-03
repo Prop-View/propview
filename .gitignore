@@ -33,3 +33,4 @@ infra/telephony/provisioning/.env.bak
 # Local run logs from the background worker / tool router
 .worker.log
 .toolrouter.log
+services/gemini-client/voice_samples/

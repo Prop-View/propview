@@ -92,6 +92,21 @@ DEFAULT_FILLER_DELAY_SECONDS = 0.5  # plan's threshold for "tool calls expected 
 # triggers on turns that are genuinely slower than usual.
 DEFAULT_ACK_DELAY_SECONDS = 1.2
 
+# Backchannel: the short "mm-hmm" a human listener makes *while* the
+# other person is still talking. Without it the agent is perfectly,
+# unnervingly silent through a long caller turn, and callers start asking
+# "hello? are you there?".
+#
+# Deliberately conservative. It fires at most once per caller utterance,
+# only after the caller has been talking continuously for this long (a
+# cue over a short question would be an interruption, not encouragement),
+# and it re-checks at playback time that the agent has not meanwhile
+# started speaking.
+DEFAULT_BACKCHANNEL_DELAY_SECONDS = 4.0
+# Tucked under the caller rather than level with them: at full volume a
+# cue reads as the agent trying to take the turn.
+BACKCHANNEL_GAIN = 0.45
+
 # Gemini Live only generates audio in response to input, and a connected
 # SIP leg is not input -- so with nothing sent, the agent sits silent
 # until the caller speaks first. On a phone call that reads as a dead
@@ -148,6 +163,7 @@ class CallOrchestrator:
         fallback_session_factory: Callable[[], Awaitable[GeminiSessionLike]] | None = None,
         conversation_context: ConversationContextStore | None = None,
         greet_on_connect: bool = True,
+        backchannel_delay_seconds: float | None = DEFAULT_BACKCHANNEL_DELAY_SECONDS,
     ):
         self._room = room
         self._gemini = gemini_session
@@ -224,6 +240,10 @@ class CallOrchestrator:
         # spoken to. See GREETING_KICKOFF_TEXT.
         self._greet_on_connect = greet_on_connect
         self._greeting_sent = False
+        # None disables backchannel cues entirely. See
+        # DEFAULT_BACKCHANNEL_DELAY_SECONDS.
+        self._backchannel_delay_seconds = backchannel_delay_seconds
+        self._backchannel: VocalFillerPlayer | None = None
 
     async def start(self) -> None:
         self._telemetry.start()
@@ -326,6 +346,9 @@ class CallOrchestrator:
                     for speech_event in self._vad.process(pcm16_bytes):
                         if speech_event.kind == "speech_started":
                             self._handle_predictive_speech_start()
+                            self._start_backchannel()
+                        else:
+                            self._stop_backchannel()
                 await self._send_audio_with_fallback(pcm16_bytes)
         except asyncio.CancelledError:
             raise
@@ -481,6 +504,38 @@ class CallOrchestrator:
             # the tool call itself resolves, so this is safe to call twice.
             self._tasks.append(asyncio.create_task(self._active_filler.stop()))
 
+    def _start_backchannel(self) -> None:
+        """Arm a listening cue for a caller who has settled into a long
+        turn. Nothing plays unless they are still going after the delay,
+        so short answers stay silent.
+
+        Keyed off VAD speech onset rather than the transcript's `finished`
+        marker (which the ack filler uses) because this must land *during*
+        the caller's sentence, and the transcript marker by definition
+        only arrives once it is over.
+        """
+        if self._backchannel_delay_seconds is None or self._publish_source is None:
+            return
+        self._stop_backchannel()
+        cue = VocalFillerPlayer(
+            self._publish_source,
+            delay_seconds=self._backchannel_delay_seconds,
+            prefix=ACK_PREFIX,
+            gain=BACKCHANNEL_GAIN,
+            # The agent taking its turn during the wait turns a cue into
+            # an interruption of the agent's own speech.
+            should_play=lambda: not self._agent_speaking and not self._suppress_gemini_audio,
+        )
+        cue.start()
+        self._backchannel = cue
+
+    def _stop_backchannel(self) -> None:
+        cue = self._backchannel
+        if cue is None:
+            return
+        self._backchannel = None
+        self._tasks.append(asyncio.create_task(cue.stop()))
+
     def _record_transcript_chunk(self, chunk: TranscriptChunk) -> None:
         # Transcription streams incrementally and "is independent to the
         # model turn" (Gemini's own docs) -- keep appending to a per-speaker
@@ -488,6 +543,8 @@ class CallOrchestrator:
         # that utterance complete.
         self._transcript_buffer[chunk.speaker] += chunk.text
         if chunk.finished:
+            if chunk.speaker == "caller":
+                self._stop_backchannel()  # they stopped; the ack filler owns the gap now
             completed_text = self._transcript_buffer[chunk.speaker]
             self._flush_transcript_buffer(chunk.speaker)
             if chunk.speaker == "caller":

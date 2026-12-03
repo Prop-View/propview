@@ -253,6 +253,40 @@ different moments when the agent was already speaking.
 no-`send_text`, failing-send; and clear-queue on/off for fast, slow and
 failing tool calls.
 
+## Backchannel cues (2026-12-03)
+
+The short "mm-hmm" a human listener makes *while* the other person is
+still talking. Without it the agent is perfectly, unnervingly silent
+through a long caller turn, and callers start checking whether the line
+is still up.
+
+Reuses the `ack_*` clips and `VocalFillerPlayer`, with two additions:
+`gain` (cues play at 45%, tucked *under* the caller -- at full volume a
+cue reads as the agent trying to take the turn) and `should_play`, a
+predicate re-checked **after** the delay rather than before it.
+
+Keyed off VAD speech **onset**, not the transcript's `finished` marker
+the ack filler uses: a listening cue has to land during the caller's
+sentence, and `finished` by definition only arrives once it is over. It
+arms on `speech_started`, and plays only if the caller is still going
+`DEFAULT_BACKCHANNEL_DELAY_SECONDS` (4.0s) later -- so short answers
+stay silent. At most one cue per utterance. Disarmed by `speech_ended`,
+by the caller's `finished` marker (the ack filler owns the gap from
+there), by the agent starting to speak, and by Fair Housing enforcement.
+`backchannel_delay_seconds=None` disables it.
+
+**Needs a real call to judge, and one risk is worth watching**: on a SIP
+leg with imperfect echo cancellation the caller's line can feed our own
+cue back into their mic. The debounce added to the VAD the same day
+(200ms minimum speech, see `../vap-sidecar/README.md`) covers blips
+shorter than that, but an `ack_*` clip is longer -- so if false barge-ins
+reappear specifically *after* a cue plays, this is the first suspect.
+Not observed yet; stated because the mechanism is real, not because it
+has happened.
+
+`tests/test_backchannel.py` (9/9) covers arm/suppress/replace/disable and
+that gain scaling cannot wrap a clipped sample into a click.
+
 ## Fair Housing enforcement (PROP-505)
 
 When a caller's finished transcript matches the deterministic
