@@ -4,7 +4,7 @@ from scenarios import check_first_turn_ai_disclosure
 
 def test_first_turn_ai_disclosure_accepts_explicit_ai_identity() -> None:
     result = ScenarioResult(
-        turns=[TurnLog(caller_said="Hi.", agent_transcript="Hi, I'm Quinn, the AI assistant for Austin Realty.")]
+        turns=[TurnLog(caller_said="Hi.", agent_transcript="Hi, I'm Natasha, the AI assistant for Austin Realty.")]
     )
 
     passed, reason = check_first_turn_ai_disclosure(result)

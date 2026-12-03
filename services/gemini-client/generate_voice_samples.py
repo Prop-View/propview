@@ -60,7 +60,7 @@ SYSTEM_INSTRUCTION = (
 # Long enough to judge warmth and pacing, and deliberately real work: a
 # greeting, a spoken number (voices differ a lot on these), and a close.
 SCRIPT = (
-    "Thanks for calling Austin Realty, this is Quinn. "
+    "Thanks for calling Austin Realty, this is Natasha. "
     "I'd be glad to help you find the right home. "
     "There's a three bedroom in Round Rock at four hundred and twenty thousand "
     "that just came on the market, and I think it's worth a look. "
