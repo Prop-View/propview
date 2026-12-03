@@ -97,7 +97,13 @@ class VocalFillerPlayer:
         self._delay_seconds = delay_seconds
         self._prefix = prefix
         self._task: asyncio.Task | None = None
-        self.played = False  # set True once a clip actually starts playing -- observability/testing hook
+        # Set True only once a frame has actually been accepted by the
+        # AudioSource -- not merely when the delay elapsed. Callers use it
+        # to decide whether there is filler audio in the playout queue
+        # worth cutting, and `capture_frame` back-pressures, so "the timer
+        # fired" and "our audio is in the queue" are genuinely different
+        # moments when the agent was already speaking.
+        self.played = False
 
     def start(self) -> None:
         self._task = asyncio.create_task(self._wait_then_play())
@@ -107,7 +113,6 @@ class VocalFillerPlayer:
         clips = _get_filler_clips(self._prefix)
         if not clips:
             return
-        self.played = True
         clip = random.choice(clips)
         logger.info("Silence exceeded %.1fs -- playing %s filler audio", self._delay_seconds, self._prefix)
         for i in range(0, len(clip), BYTES_PER_FRAME):
@@ -118,6 +123,7 @@ class VocalFillerPlayer:
                 data=chunk, sample_rate=SAMPLE_RATE_HZ, num_channels=1, samples_per_channel=SAMPLES_PER_FRAME
             )
             await self._publish_source.capture_frame(frame)
+            self.played = True
 
     async def stop(self) -> None:
         """Cancels playback immediately (mid-clip if needed) -- call once

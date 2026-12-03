@@ -200,6 +200,59 @@ sub-second audio rather than a bad clip, since five words cannot fit in
 two-set loading; `tests/test_ack_filler.py` (6/6) covers the ack's
 arm/disarm lifecycle on the orchestrator.
 
+## Opening the call, and not chopping the lead-in (2026-12-03)
+
+Two defects heard on the Tier 3 WebRTC call of 2026-12-03, both fixed.
+Neither was a model problem; both were ours.
+
+**The agent never spoke first.** Gemini Live generates audio only in
+response to input, and a connected SIP leg is not input — so nothing in
+the session made the agent open the call. The caller heard silence until
+they said something, which on a phone reads as a dead line. The greeting
+had *always* been configured (`tenant_settings.greeting` →
+`build_system_prompt(..., greeting=...)`), it just never had a turn to
+land in.
+
+Fixed by sending one short text turn (`GREETING_KICKOFF_TEXT`) the
+moment the caller's audio track is subscribed. Three points worth
+keeping:
+
+- It is hooked to **track subscription, not `start()`** — that is the
+  earliest moment somebody is provably on the line *and* able to hear a
+  reply, and it covers both entrypoints without special-casing either.
+  A real SIP caller is already in the room when the job is dispatched,
+  so the start-up scan fires it immediately; a Tier 3 browser
+  participant joins later and arrives via `track_subscribed`.
+- It carries **no greeting wording of its own**. The system prompt
+  already owns both the agency greeting and the TCPA AI disclosure;
+  duplicating either here would let the two drift.
+- It is **best-effort**. A session with no `send_text()` (the cascaded
+  fallback has none) or a send that raises logs and moves on — the
+  caller just speaks first, exactly as before. Never fail a call over a
+  greeting.
+
+Disable per call with `CallOrchestrator(greet_on_connect=False)`.
+
+**The sentence before a tool result was cut off mid-word.** Heard as
+*"let me pull up the details for that home—"* then straight into the
+tool's answer. `_handle_tool_call`'s `finally` block called
+`clear_queue()` unconditionally, to trim filler audio so it could not
+run into Gemini's real response. But `clear_queue()` is
+indiscriminate — it drops **everything** still pending, and on a fast
+tool call (the common case: a DB query comfortably beats the 0.5s filler
+threshold) no filler ever reached the queue, so the only thing it had to
+drop was Gemini's own lead-in.
+
+Fixed by gating the clear on `filler.played`. That flag now flips only
+once a frame has actually been **accepted** by the `AudioSource`, not
+merely when the delay timer fired — `capture_frame` back-pressures, so
+"the timer went off" and "our audio is in the queue" are genuinely
+different moments when the agent was already speaking.
+
+`tests/test_call_opening.py` (8/8) covers both: greet-once, disabled,
+no-`send_text`, failing-send; and clear-queue on/off for fast, slow and
+failing tool calls.
+
 ## Fair Housing enforcement (PROP-505)
 
 When a caller's finished transcript matches the deterministic

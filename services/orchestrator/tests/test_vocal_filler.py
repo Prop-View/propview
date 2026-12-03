@@ -73,7 +73,13 @@ async def test_stop_mid_playback_cancels_immediately():
     filler = VocalFillerPlayer(publish_source, delay_seconds=0.01)
 
     filler.start()
-    await asyncio.sleep(0.05)  # let one or two frames play
+    # Long enough for at least one capture_frame to *complete*: `played`
+    # now flips only once a frame has actually been accepted by the
+    # source, not merely when the delay timer fired. _handle_tool_call
+    # keys "is there filler audio worth cutting from the playout queue?"
+    # on that flag, and cutting when there is none truncates Gemini's own
+    # speech instead.
+    await asyncio.sleep(0.1)
     await filler.stop()
 
     assert filler.played is True

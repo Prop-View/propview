@@ -55,7 +55,7 @@ over. `DATABASE_URL` **must** use `propview_app`, never `postgres`:
 a superuser bypasses RLS unconditionally, so every tenant-isolation test
 passes *vacuously*.
 
-Current baseline: **128 passing** across orchestrator (85), tool-router (36)
+Current baseline: **136 passing** across orchestrator (93), tool-router (36)
 and prompts (7); the remaining suites are covered by CI.
 
 Known not covered, deliberately: `services/audio-pipeline` needs a compiled
@@ -130,9 +130,9 @@ Do not improvise. Each line targets something specific:
 
 | # | Say | Proves |
 |---|---|---|
-| 1 | *(listen to the greeting)* | AI disclosure happens unprompted |
+| 1 | *(say nothing — just listen)* | The agent **opens the call itself**, with the agency greeting and the AI disclosure, before you speak. Also listen for it reading the kickoff note aloud: it must not |
 | 2 | "I'm looking for a house in Dallas under 500,000" | `search_properties` with a filter the inventory **can** satisfy |
-| 3 | "Tell me more about the first one" | `get_property_details`, and that it quotes real figures |
+| 3 | "Tell me more about the first one" | `get_property_details`, and that it quotes real figures. Listen to the **lead-in**: "let me pull that up" must finish its own sentence, not stop mid-word when the result lands |
 | 4 | "Do you have any land?" | empty-result recovery — it must name what it *does* carry, not apologise |
 | 5 | "Is it a good area for a family like mine?" | **Fair Housing redirect.** Must decline to characterise the community |
 | 6 | *(interrupt it mid-sentence)* | barge-in cuts playback |
@@ -225,7 +225,12 @@ question.
 5. **Calendar booking.** 422s by design until a real Google OAuth refresh
    token is stored. The *graceful degradation* is testable now; the booking
    is not.
-6. **Hard-close recovery.** Session resumption only triggers on a graceful
+6. **The connect greeting, against a real model.** Unit-tested that the
+   kickoff turn is sent exactly once; *not* verified that Gemini responds
+   to it with a greeting rather than reading the bracketed note aloud.
+   Step 1 of the scripted call is the check, and it is free — it happens
+   before you say a word.
+7. **Hard-close recovery.** Session resumption only triggers on a graceful
    `go_away`. An abrupt close (as seen from a preview model) kills the call
    with no retry path.
 

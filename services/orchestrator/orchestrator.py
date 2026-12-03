@@ -92,6 +92,20 @@ DEFAULT_FILLER_DELAY_SECONDS = 0.5  # plan's threshold for "tool calls expected 
 # triggers on turns that are genuinely slower than usual.
 DEFAULT_ACK_DELAY_SECONDS = 1.2
 
+# Gemini Live only generates audio in response to input, and a connected
+# SIP leg is not input -- so with nothing sent, the agent sits silent
+# until the caller speaks first. On a phone call that reads as a dead
+# line: the caller says "hello?" into silence and only then gets greeted.
+# One short text turn, sent the moment the caller's audio track is
+# subscribed, starts the model's first turn. It deliberately carries no
+# wording of its own: the system prompt already owns both the agency
+# greeting and the TCPA AI disclosure, and duplicating either here would
+# let the two drift apart.
+GREETING_KICKOFF_TEXT = (
+    "[The caller has just connected and has not said anything yet. "
+    "Open the call now, in one short turn. Do not read this note aloud.]"
+)
+
 
 def build_gemini_tools(remote_tools: list[genai_types.Tool]) -> list[genai_types.Tool]:
     """Merges the Tool Router's remote tool schemas with locally-dispatched
@@ -133,6 +147,7 @@ class CallOrchestrator:
         health_monitor: HealthMonitor | None = None,
         fallback_session_factory: Callable[[], Awaitable[GeminiSessionLike]] | None = None,
         conversation_context: ConversationContextStore | None = None,
+        greet_on_connect: bool = True,
     ):
         self._room = room
         self._gemini = gemini_session
@@ -205,6 +220,10 @@ class CallOrchestrator:
         self._tool_invocations: list[ToolInvocationRecord] = []
         self._barge_in_count: int = 0
         self._call_transferred: bool = False
+        # Whether the agent opens the call rather than waiting to be
+        # spoken to. See GREETING_KICKOFF_TEXT.
+        self._greet_on_connect = greet_on_connect
+        self._greeting_sent = False
 
     async def start(self) -> None:
         self._telemetry.start()
@@ -249,7 +268,41 @@ class CallOrchestrator:
         self._telemetry.record_track_subscribed(participant.identity)
         self._caller_identity = participant.identity  # needed for PROP-503's transfer_sip_participant call
         self._capture_caller_phone_number(participant)
+        self._maybe_greet_caller()
         self._tasks.append(asyncio.create_task(self._forward_caller_audio_to_gemini(track)))
+
+    def _maybe_greet_caller(self) -> None:
+        """Make the agent speak first.
+
+        Hooked to the caller's audio track rather than to `start()`,
+        because that is the earliest moment we know somebody is actually
+        on the line *and* able to hear a reply. It covers both
+        entrypoints without special-casing either: on a real SIP call the
+        caller is already in the room when the job is dispatched, so the
+        start-up scan fires this immediately; a browser participant
+        (Tier 3) joins later and arrives via `track_subscribed`.
+
+        Fires at most once per call -- a caller who publishes a second
+        audio track must not be greeted twice.
+        """
+        if not self._greet_on_connect or self._greeting_sent:
+            return
+        send_text = getattr(self._gemini, "send_text", None)
+        if send_text is None:
+            # The cascaded fallback session has no text-turn affordance.
+            # Opening the call is worth having, not worth failing over.
+            logger.info("Session exposes no send_text() -- skipping the connect greeting")
+            return
+        self._greeting_sent = True
+        self._tasks.append(asyncio.create_task(self._send_greeting_kickoff(send_text)))
+
+    async def _send_greeting_kickoff(self, send_text) -> None:
+        try:
+            await send_text(GREETING_KICKOFF_TEXT)
+            logger.info("Sent connect greeting kickoff -- agent opens the call")
+        except Exception as exc:  # noqa: BLE001 -- never lose a call over a greeting
+            logger.exception("Connect greeting failed; the caller will have to speak first")
+            self._telemetry.record_error("greeting_kickoff", exc)
 
     def _capture_caller_phone_number(self, participant) -> None:
         # LiveKit's SIP bridge sets "sip.phoneNumber" on the SIP
@@ -650,10 +703,18 @@ class CallOrchestrator:
         finally:
             self._active_filler = None
             await filler.stop()
-            # Cut off any filler audio still queued/playing so it can't
-            # overlap Gemini's real response, which starts as soon as
-            # send_tool_response() below returns.
-            self._publish_source.clear_queue()
+            # Trim the filler's tail so it can't run on into Gemini's real
+            # response, which starts as soon as send_tool_response() below
+            # returns -- but ONLY if filler audio actually reached the
+            # queue. clear_queue() is indiscriminate: it drops everything
+            # still pending, and on a fast tool call (the common case --
+            # a DB query beats the 0.5s filler threshold) the only thing
+            # pending is Gemini's own lead-in. Clearing unconditionally
+            # chopped "let me pull up the details for that home" off
+            # mid-word every single time, immediately before the tool
+            # result was spoken. Observed on the 2026-12-03 Tier 3 call.
+            if filler.played:
+                self._publish_source.clear_queue()
             self._agent_speaking = False
 
         execution_time_ms = (time.monotonic() - started_at) * 1000
