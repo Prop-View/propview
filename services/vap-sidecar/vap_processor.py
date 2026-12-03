@@ -20,6 +20,7 @@ PROP-202's "GPU compute overhead" risk.
 
 from __future__ import annotations
 
+import math
 from dataclasses import dataclass
 from typing import Literal
 
@@ -29,6 +30,24 @@ from silero_vad import VADIterator, load_silero_vad
 SAMPLE_RATE_HZ = 16000
 WINDOW_SAMPLES = 512  # Silero VAD v5+'s required fixed window at 16kHz (32ms)
 WINDOW_BYTES = WINDOW_SAMPLES * 2  # 16-bit PCM
+
+# How long speech must persist before `speech_started` is reported.
+#
+# Silero's VADIterator triggers on the *first* 32ms window above
+# threshold, which makes it a hair trigger for barge-in: a cough, a
+# keyboard knock, a breath or a scrap of room noise fires it just as
+# readily as a caller actually cutting in. On the 2026-12-03 Tier 3 call
+# that cost us 12 false barge-ins out of 13 -- each one clearing the
+# playout queue mid-word while the agent was speaking, which is heard as
+# a sentence breaking apart and then resuming from the middle.
+#
+# Requiring speech to persist costs barge-in latency one-for-one, so this
+# is a real trade against PROP-203's 80ms target and is deliberately not
+# set higher than it needs to be. 200ms comfortably outlasts a knock or a
+# breath while staying well under the length of any real spoken syllable,
+# so a caller genuinely interrupting still cuts the agent off inside a
+# quarter-second.
+DEFAULT_MIN_SPEECH_DURATION_MS = 200
 
 
 @dataclass
@@ -54,6 +73,7 @@ class SpeechActivityDetector:
         threshold: float = 0.5,
         min_silence_duration_ms: int = 100,
         speech_pad_ms: int = 30,
+        min_speech_duration_ms: int = DEFAULT_MIN_SPEECH_DURATION_MS,
     ):
         model = load_silero_vad(onnx=True)
         self._iterator = VADIterator(
@@ -64,6 +84,15 @@ class SpeechActivityDetector:
             speech_pad_ms=speech_pad_ms,
         )
         self._byte_buffer = bytearray()
+        # Silero has no min-speech-duration of its own, so hold a start
+        # back until it has survived this many windows. 0 restores the
+        # raw hair-trigger behaviour.
+        self._min_speech_windows = math.ceil(
+            min_speech_duration_ms * SAMPLE_RATE_HZ / 1000 / WINDOW_SAMPLES
+        )
+        self._pending_start: SpeechEvent | None = None
+        self._windows_since_start = 0
+        self._speech_open = False  # a start was actually reported, so an end has a pair
 
     def process(self, pcm16_bytes: bytes) -> list[SpeechEvent]:
         self._byte_buffer.extend(pcm16_bytes)
@@ -74,12 +103,36 @@ class SpeechActivityDetector:
             pcm = np.frombuffer(window_bytes, dtype=np.int16).astype(np.float32) / 32768.0
 
             result = self._iterator(pcm)
+
+            # A held-back start matures into a real one once speech has
+            # lasted long enough. The offset reported is still the true
+            # onset, not the moment we decided to believe it.
+            if self._pending_start is not None:
+                self._windows_since_start += 1
+                if self._windows_since_start >= self._min_speech_windows:
+                    events.append(self._pending_start)
+                    self._pending_start = None
+                    self._speech_open = True
+
             if result is None:
                 continue
+
             if "start" in result:
-                events.append(SpeechEvent(kind="speech_started", sample_offset=result["start"]))
-            else:
+                start = SpeechEvent(kind="speech_started", sample_offset=result["start"])
+                if self._min_speech_windows <= 1:
+                    events.append(start)
+                    self._speech_open = True
+                else:
+                    self._pending_start = start
+                    self._windows_since_start = 0
+            elif self._pending_start is not None:
+                # Speech ended before it ever qualified -- a blip, not a
+                # turn. Drop the pair; reporting the end alone would leave
+                # callers with an unmatched event.
+                self._pending_start = None
+            elif self._speech_open:
                 events.append(SpeechEvent(kind="speech_ended", sample_offset=result["end"]))
+                self._speech_open = False
         return events
 
     def reset(self) -> None:
@@ -88,3 +141,6 @@ class SpeechActivityDetector:
         call instead)."""
         self._iterator.reset_states()
         self._byte_buffer.clear()
+        self._pending_start = None
+        self._windows_since_start = 0
+        self._speech_open = False

@@ -51,7 +51,7 @@ from orchestrator import CallOrchestrator, build_gemini_tools  # noqa: E402
 from session_store import SessionStore  # noqa: E402
 from system_prompt import build_system_prompt  # noqa: E402
 from tool_client import ToolRouterClient  # noqa: E402
-from vap_processor import SpeechActivityDetector  # noqa: E402
+from vap_processor import DEFAULT_MIN_SPEECH_DURATION_MS, SpeechActivityDetector  # noqa: E402
 from tenant_settings import get_tenant_call_settings  # noqa: E402
 
 sys.path.append(str(Path(__file__).resolve().parent.parent / "scheduling"))
@@ -67,6 +67,11 @@ TOOL_ROUTER_URL = os.environ.get("TOOL_ROUTER_URL", "http://localhost:8000")
 DATABASE_URL = os.environ.get("DATABASE_URL")  # optional -- transcript saving skipped if unset
 AGENCY_NAME = os.environ.get("AGENCY_NAME", "our brokerage")
 ENABLE_PREDICTIVE_BARGE_IN = os.environ.get("ENABLE_PREDICTIVE_BARGE_IN", "true").lower() != "false"
+# How long caller speech must persist before it counts as a barge-in.
+# Raise it if the agent is still being cut off by room noise; lower it
+# only with a real call to show the false positives have not returned.
+# See vap_processor.DEFAULT_MIN_SPEECH_DURATION_MS for the full reasoning.
+VAP_MIN_SPEECH_MS = int(os.environ.get("VAP_MIN_SPEECH_MS", DEFAULT_MIN_SPEECH_DURATION_MS))
 # PROP-501/502 -- all three unset skips the cascaded fallback entirely (a
 # session error/latency spike just ends the call, as it did before this existed).
 DEEPGRAM_API_KEY = os.environ.get("DEEPGRAM_API_KEY")
@@ -190,7 +195,11 @@ async def _run_orchestrator_on_room(room: rtc.Room, tenant_id: str) -> None:
     ) as gemini_session:
         # One detector per call -- its VADIterator carries hysteresis state
         # across audio windows, so it must not be shared between calls.
-        vad_detector = SpeechActivityDetector() if ENABLE_PREDICTIVE_BARGE_IN else None
+        vad_detector = (
+            SpeechActivityDetector(min_speech_duration_ms=VAP_MIN_SPEECH_MS)
+            if ENABLE_PREDICTIVE_BARGE_IN
+            else None
+        )
         orchestrator = CallOrchestrator(
             room=room,
             gemini_session=gemini_session,
