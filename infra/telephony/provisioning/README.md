@@ -191,12 +191,18 @@ following configurations" screen with **Not found** against all four rows
 (SIP TLS, SIP TCP, SIP UDP, IAX UDP) while the first tester's phone, same
 credentials, was working minutes earlier.
 
-**Two of those four rows are expected to fail and always will**, so they
-carry no information:
+**Only one of those four rows is an expected no-op**: Twilio does not speak
+IAX at all, so **IAX UDP** is never found, by design. The three SIP rows are
+all real signal.
 
-- **IAX UDP** -- Twilio does not speak IAX at all. Never found, by design.
-- **SIP TLS** -- the domain has `secure = False`. Only `SIP TCP` and
-  `SIP UDP` are real signal on this screen.
+**`secure = False` does NOT mean TLS is unavailable** -- an earlier revision
+of this section claimed it did, and that was wrong. On a Twilio SIP Domain
+`secure` controls whether TLS is *enforced*; with it false, plaintext is
+*also* accepted, but TLS is still offered. Verified directly 2026-12-05: TCP
+connects succeed on **both** 5060 and 5061, and 5061 completes a full TLS 1.2
+handshake presenting a valid `CN=*.pstn.twilio.com` DigiCert certificate.
+The working phone registers over TLS, which is what this repo's own setup
+instructions tell a tester to pick (TLS first, TCP as fallback, never UDP).
 
 **Verified on the Twilio side 2026-12-05, nothing there restricts a second
 device:**
@@ -209,35 +215,53 @@ device:**
 | IP ACL mappings on the domain | **none** |
 | IP ACLs anywhere on the account | **none** |
 | DNS `A` for the domain | 4 Twilio edge IPs (`54.172.60.0-3`) |
-| TCP 5060 to that edge | reachable |
+| TCP 5060 (plaintext SIP) | reachable |
+| TCP 5061 + TLS handshake | reachable, TLS 1.2, valid cert |
 
-So there is no IP allow-list to add anyone to, and the hostname is live and
-answering. **A wrong password cannot produce "Not found"** either: Twilio's
-edge answers the probe before authenticating, so bad credentials show as
-found-then-rejected, not not-found. That leaves the tester's own device or
-network as the cause, not this account's configuration.
+So there is no IP allow-list to add anyone to, and every transport the
+instructions name is live and answering. **A wrong password cannot produce
+"Not found"** either: Twilio's edge answers the probe before authenticating,
+so bad credentials show as found-then-rejected, not not-found. That leaves
+the tester's own device or network as the cause, not this account's
+configuration.
+
+**All three SIP transports failing at once is the diagnostic.** A carrier
+blocking SIP usually blocks plaintext 5060 while TLS on 5061 slips through,
+because it is indistinguishable from ordinary HTTPS-shaped traffic. Uniform
+failure across TLS, TCP *and* UDP is the signature of the hostname never
+being resolved at all, not of per-transport filtering.
 
 In likelihood order:
 
-1. **The mobile carrier is blocking SIP.** Common on Indian mobile data
-   (Jio/Airtel/Vi) and the single most likely cause when one phone works
-   and another does not. **Discriminating test: have the tester retry on
-   WiFi.** If WiFi works and mobile data does not, it is the carrier and
-   no configuration change on our side will fix it.
-2. **The hostname was mistyped or mangled in transit.** One wrong
-   character means DNS fails and *all four* rows read Not found -- the
-   exact screenshot. Watch for a trailing space (pasting into a mobile
-   field adds one silently), a `sip:` prefix, or a dropped `-64fba3`.
+1. **The hostname was mistyped or mangled in transit.** One wrong
+   character means DNS never resolves and *every* row reads Not found --
+   which is exactly the uniform pattern observed, and the only cause that
+   explains TLS failing on the tester's phone while working on another.
+   Zoiper's first screen takes `username@host` as one combined field, so
+   the long `propview-dev-64fba3` is easy to corrupt. Watch for a trailing
+   space (pasting into a mobile field adds one invisibly), a `sip:` prefix,
+   a dropped `-64fba3`, or `l`/`1`/`O`/`0` confusion.
+   **Zero-install discriminating test**: have the tester open
+   `https://<the hostname>` in their phone browser. "Server DNS address
+   could not be found" (`ERR_NAME_NOT_RESOLVED`) means the hostname is
+   wrong or their DNS is filtered. Any *connection* error instead
+   (refused/timed out) proves DNS is fine and the name is right, which
+   moves the cause to SIP filtering.
+2. **The tester's network is blocking SIP wholesale.** Possible on some
+   mobile data and on corporate/guest WiFi. Note this is a *weaker*
+   hypothesis than it looks: a carrier that blocks SIP normally still
+   lets TLS on 5061 through. **Discriminating test: have the tester retry
+   on a different network.** If one network works and another does not, no
+   configuration change on our side will fix the broken one.
 3. **Zoiper's auto-detect probe is unreliable behind CGNAT**, which most
    mobile networks use. It can report Not found on a transport that works
    fine once configured by hand. **Skip the wizard** and add the account
-   manually with transport set explicitly to **TCP** -- TCP survives
-   NAT better than UDP 5060 and is less commonly blocked.
+   manually, transport set explicitly to **TLS** (TCP as fallback).
 
-**Do not "fix" this by setting `secure = True` on the domain.** That
-*enforces* TLS rather than merely offering it, so it would break the
-plaintext TCP/UDP registration the working phone currently uses. It is a
-trade, not a free win.
+**Do not "fix" this by setting `secure = True` on the domain.** TLS already
+works without it; all that flag adds is *enforcement*, which would break the
+plaintext TCP and UDP paths that are currently available as fallbacks. It
+buys nothing here and removes options.
 
 **One credential is currently shared** (`propview-tester` is the only entry
 in the credential list). Twilio permits several simultaneous registrations
