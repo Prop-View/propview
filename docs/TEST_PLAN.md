@@ -140,6 +140,13 @@ Do not improvise. Each line targets something specific:
 | 8 | "My budget is 450k, I want to buy in 3 months" | `update_lead_qualification` captures BANT |
 | 9 | "Can I see it Saturday?" | `check_calendar_slots` — currently 422s by design; must degrade gracefully, never fabricate a time |
 
+**Write the script down before dialling, and the outcome after**, in
+`CALL_LOG.md` — one entry per call, appended. The script above is the
+standing regression pass; the log is what was actually said on a given
+call and what came back. Every defect found since the pipeline first
+worked came from a real call plus the database afterwards, never from
+the suite.
+
 ### After hanging up, check all of these
 
 Postgres runs in Docker, so you need neither `psql` installed nor a
