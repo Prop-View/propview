@@ -225,13 +225,24 @@ so bad credentials show as found-then-rejected, not not-found. That leaves
 the tester's own device or network as the cause, not this account's
 configuration.
 
-**All three SIP transports failing at once is the diagnostic.** A carrier
-blocking SIP usually blocks plaintext 5060 while TLS on 5061 slips through,
-because it is indistinguishable from ordinary HTTPS-shaped traffic. Uniform
-failure across TLS, TCP *and* UDP is the signature of the hostname never
-being resolved at all, not of per-transport filtering.
+**RESOLVED 2026-12-05: it was the tester's WiFi network.** He retried on a
+different network and registered first time, same credentials, same
+hostname, unchanged.
 
-In likelihood order:
+**That result corrects a heuristic stated here earlier.** The reasoning was
+that a network blocking SIP usually blocks plaintext 5060 while TLS on 5061
+slips through, being indistinguishable from ordinary HTTPS-shaped traffic --
+so uniform failure across all three transports supposedly pointed at the
+hostname never resolving. **That inference was wrong.** A restrictive WiFi
+network (captive-portal guest WiFi, an office firewall, consumer routers
+with SIP ALG misbehaving) can and did block TLS on 5061 as well. Do not
+treat "TLS failed too" as evidence against a network block.
+
+So when a second device fails with everything green on the Twilio side,
+**try a different network first** -- it is both the most likely cause and
+the cheapest thing to test. Only chase the hostname afterwards.
+
+Remaining causes, in likelihood order:
 
 1. **The hostname was mistyped or mangled in transit.** One wrong
    character means DNS never resolves and *every* row reads Not found --
@@ -247,11 +258,10 @@ In likelihood order:
    wrong or their DNS is filtered. Any *connection* error instead
    (refused/timed out) proves DNS is fine and the name is right, which
    moves the cause to SIP filtering.
-2. **The tester's network is blocking SIP wholesale.** Possible on some
-   mobile data and on corporate/guest WiFi. Note this is a *weaker*
-   hypothesis than it looks: a carrier that blocks SIP normally still
-   lets TLS on 5061 through. **Discriminating test: have the tester retry
-   on a different network.** If one network works and another does not, no
+2. **The tester's network is blocking SIP wholesale** -- the actual cause
+   on 2026-12-05. Seen on guest/office WiFi and some mobile data, and it
+   can take out all three transports including TLS. **Discriminating test:
+   retry on a different network.** If one works and another does not, no
    configuration change on our side will fix the broken one.
 3. **Zoiper's auto-detect probe is unreliable behind CGNAT**, which most
    mobile networks use. It can report Not found on a transport that works
