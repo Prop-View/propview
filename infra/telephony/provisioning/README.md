@@ -184,6 +184,81 @@ Because the TwiML is static, **whatever digits the softphone dials, the call
 lands on the DID.** Dial the real number anyway so the test matches what a
 caller would do.
 
+### Onboarding a second tester: what "Not found" on all four transports means
+
+A second tester given the same credentials hit Zoiper's "choose between the
+following configurations" screen with **Not found** against all four rows
+(SIP TLS, SIP TCP, SIP UDP, IAX UDP) while the first tester's phone, same
+credentials, was working minutes earlier.
+
+**Two of those four rows are expected to fail and always will**, so they
+carry no information:
+
+- **IAX UDP** -- Twilio does not speak IAX at all. Never found, by design.
+- **SIP TLS** -- the domain has `secure = False`. Only `SIP TCP` and
+  `SIP UDP` are real signal on this screen.
+
+**Verified on the Twilio side 2026-12-05, nothing there restricts a second
+device:**
+
+| Checked | Result |
+|---|---|
+| `sip_registration` | `True` |
+| `auth.registrations` credential-list mapping | present (`propview-softphone`) |
+| `auth.calls` credential-list mapping | present (same list) |
+| IP ACL mappings on the domain | **none** |
+| IP ACLs anywhere on the account | **none** |
+| DNS `A` for the domain | 4 Twilio edge IPs (`54.172.60.0-3`) |
+| TCP 5060 to that edge | reachable |
+
+So there is no IP allow-list to add anyone to, and the hostname is live and
+answering. **A wrong password cannot produce "Not found"** either: Twilio's
+edge answers the probe before authenticating, so bad credentials show as
+found-then-rejected, not not-found. That leaves the tester's own device or
+network as the cause, not this account's configuration.
+
+In likelihood order:
+
+1. **The mobile carrier is blocking SIP.** Common on Indian mobile data
+   (Jio/Airtel/Vi) and the single most likely cause when one phone works
+   and another does not. **Discriminating test: have the tester retry on
+   WiFi.** If WiFi works and mobile data does not, it is the carrier and
+   no configuration change on our side will fix it.
+2. **The hostname was mistyped or mangled in transit.** One wrong
+   character means DNS fails and *all four* rows read Not found -- the
+   exact screenshot. Watch for a trailing space (pasting into a mobile
+   field adds one silently), a `sip:` prefix, or a dropped `-64fba3`.
+3. **Zoiper's auto-detect probe is unreliable behind CGNAT**, which most
+   mobile networks use. It can report Not found on a transport that works
+   fine once configured by hand. **Skip the wizard** and add the account
+   manually with transport set explicitly to **TCP** -- TCP survives
+   NAT better than UDP 5060 and is less commonly blocked.
+
+**Do not "fix" this by setting `secure = True` on the domain.** That
+*enforces* TLS rather than merely offering it, so it would break the
+plaintext TCP/UDP registration the working phone currently uses. It is a
+trade, not a free win.
+
+**One credential is currently shared** (`propview-tester` is the only entry
+in the credential list). Twilio permits several simultaneous registrations
+per credential, so this does not block a second tester -- but per-tester
+credentials are better hygiene and make it possible to tell who placed
+which call. Add one with:
+
+```bash
+# from this directory, with .env loaded
+python -c "
+import os; from dotenv import load_dotenv; from twilio.rest import Client
+load_dotenv()
+c = Client(os.environ['TWILIO_ACCOUNT_SID'], os.environ['TWILIO_AUTH_TOKEN'])
+cred = c.sip.credential_lists(os.environ['TWILIO_SIP_CREDENTIAL_LIST_SID']).credentials.create(
+    username='propview-tester2', password='<a-strong-password>')
+print(cred.sid, cred.username)"
+```
+
+Password rules are Twilio's: at least 12 characters, with upper, lower and
+a digit.
+
 ### Costs
 
 Roughly $0.014/min outbound plus $0.0085/min inbound — about **$0.023/min**,
