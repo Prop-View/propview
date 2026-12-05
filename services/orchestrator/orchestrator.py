@@ -34,7 +34,14 @@ from livekit import api, rtc
 from conversation_context import ContextLine, ConversationContextStore
 from conversation_store import ToolInvocationRecord, save_conversation_data
 from db import tenant_connection
-from gemini_live_client import AudioChunk, Interrupted, ToolCallRequest, TranscriptChunk, TurnComplete
+from gemini_live_client import (
+    AudioChunk,
+    Interrupted,
+    ToolCallRequest,
+    ToolResponse,
+    TranscriptChunk,
+    TurnComplete,
+)
 from human_transfer import transfer_to_broker
 from metrics import FALLBACK_SWITCHES, HUMAN_TRANSFERS, TOOL_CALLS, TOOL_LATENCY_SECONDS
 from pre_transfer_summary import build_pre_transfer_summary
@@ -97,12 +104,17 @@ DEFAULT_ACK_DELAY_SECONDS = 1.2
 # unnervingly silent through a long caller turn, and callers start asking
 # "hello? are you there?".
 #
-# Deliberately conservative. It fires at most once per caller utterance,
-# only after the caller has been talking continuously for this long (a
-# cue over a short question would be an interruption, not encouragement),
-# and it re-checks at playback time that the agent has not meanwhile
-# started speaking.
-DEFAULT_BACKCHANNEL_DELAY_SECONDS = 4.0
+# It fires at most once per caller utterance, only after the caller has
+# been talking continuously for this long (a cue over a short question
+# would be an interruption, not encouragement), and it re-checks at
+# playback time that the agent has not meanwhile started speaking.
+#
+# Was 4.0s, which turned out to be far too conservative to ever fire: on
+# the 2026-12-05 call no cue played once, because ordinary conversational
+# turns ("I want to see a condo in a price range of 500k") run 2-3
+# seconds. 2.5s still sits above a short question while actually
+# reaching the long turns this exists for. Tune by ear, not by argument.
+DEFAULT_BACKCHANNEL_DELAY_SECONDS = 2.5
 # Tucked under the caller rather than level with them: at full volume a
 # cue reads as the agent trying to take the turn.
 BACKCHANNEL_GAIN = 0.45
@@ -140,6 +152,11 @@ class GeminiSessionLike(Protocol):
     async def send_end_of_audio(self) -> None: ...
     async def send_tool_response(self, call_id: str, name: str, response: dict) -> None: ...
     def receive_events(self): ...  # AsyncIterator[AudioChunk | TurnComplete | Interrupted | ToolCallRequest]
+
+    # send_tool_responses(list[ToolResponse]) is optional: only sessions
+    # that can emit a *batched* toolCall need it, and the cascaded
+    # fallback session emits no tool calls at all. _reply_to_tool_batch
+    # probes for it and degrades to one send_tool_response per call.
 
 
 class CallOrchestrator:
@@ -244,6 +261,9 @@ class CallOrchestrator:
         # DEFAULT_BACKCHANNEL_DELAY_SECONDS.
         self._backchannel_delay_seconds = backchannel_delay_seconds
         self._backchannel: VocalFillerPlayer | None = None
+        # Responses accumulated for one batched `toolCall` message, held
+        # back until the batch is complete -- see _handle_tool_call_event.
+        self._pending_tool_responses: list[ToolResponse] = []
 
     async def start(self) -> None:
         self._telemetry.start()
@@ -471,7 +491,7 @@ class CallOrchestrator:
                 # _handle_tool_call starts it -- drop the generic ack so
                 # the two can never overlap on the same AudioSource.
                 self._stop_ack_filler()
-                await self._handle_tool_call(event)
+                await self._handle_tool_call_event(event)
             elif isinstance(event, TranscriptChunk):
                 self._record_transcript_chunk(event)
 
@@ -547,6 +567,12 @@ class CallOrchestrator:
                 self._stop_backchannel()  # they stopped; the ack filler owns the gap now
             completed_text = self._transcript_buffer[chunk.speaker]
             self._flush_transcript_buffer(chunk.speaker)
+            if not completed_text:
+                # A `finished` marker with nothing buffered: the utterance
+                # was already flushed (a barge-in flushes early). There is
+                # no new caller speech to screen or to acknowledge, and
+                # arming an ack here would talk over whatever follows.
+                return
             if chunk.speaker == "caller":
                 redirect = check_fair_housing(completed_text)
                 if redirect is not None:
@@ -719,6 +745,55 @@ class CallOrchestrator:
                 )
             )
 
+    async def _handle_tool_call_event(self, call: ToolCallRequest) -> None:
+        """Entry point from the event loop. Runs the tool; the reply is
+        sent by _reply_to_tool_call, immediately or once the rest of the
+        batch has run."""
+        if call.batch_size > 1 and call.batch_index == 0:
+            # A fresh batch. Drop anything stranded by a previous one --
+            # an interruption or a session switch can abandon a batch
+            # mid-flight, and those stale responses must never be sent
+            # alongside this batch's (wrong call ids, wrong turn).
+            self._pending_tool_responses = []
+        await self._handle_tool_call(call)
+
+    async def _reply_to_tool_call(self, call: ToolCallRequest, response: dict) -> None:
+        """Hand one tool's result back to Gemini.
+
+        A single-call `toolCall` message (the overwhelmingly common case)
+        replies immediately, exactly as before. A *batched* message is
+        held until every call in it has run, then answered in one send:
+        the Live API expects all of a batch's responses together, and
+        replying one at a time makes the model generate a turn per
+        response. On the 2026-12-05 call that was audible as the same
+        sentence spoken twice.
+        """
+        if call.batch_size <= 1:
+            await self._gemini.send_tool_response(call_id=call.id, name=call.name, response=response)
+            return
+
+        self._pending_tool_responses.append(ToolResponse(call_id=call.id, name=call.name, response=response))
+        if len(self._pending_tool_responses) < call.batch_size:
+            return
+
+        batch, self._pending_tool_responses = self._pending_tool_responses, []
+        send_many = getattr(self._gemini, "send_tool_responses", None)
+        if send_many is None:
+            # A session that cannot batch (the cascaded fallback, or a
+            # test fake) -- one at a time is still correct, just the
+            # behaviour this method exists to avoid.
+            logger.warning(
+                "Session exposes no send_tool_responses() -- replying to a batch of %d one at a time",
+                len(batch),
+            )
+            for reply in batch:
+                await self._gemini.send_tool_response(
+                    call_id=reply.call_id, name=reply.name, response=reply.response
+                )
+            return
+        logger.info("Replying to a batch of %d tool calls in one message", len(batch))
+        await send_many(batch)
+
     async def _handle_tool_call(self, call: ToolCallRequest) -> None:
         if call.name == "transfer_to_human_agent":
             # Dispatched locally, not through self._tool_client -- see
@@ -787,14 +862,24 @@ class CallOrchestrator:
             "tool_execution_completed",
             self._room.name,
             metrics={"execution_time_ms": round(execution_time_ms, 1), "filler_played": filler.played},
-            payload={"tool_name": call.name, "args": call.args, "error": error},
+            # batch_size/batch_index tell a duplicate tool call in one
+            # batched message apart from the model genuinely asking twice
+            # -- the two look identical in the tool_invocations table.
+            payload={
+                "tool_name": call.name,
+                "args": call.args,
+                "error": error,
+                "call_id": call.id,
+                "batch_size": call.batch_size,
+                "batch_index": call.batch_index,
+            },
             level="ERROR" if error else "INFO",
         )
         TOOL_CALLS.labels(tenant_id=self._tenant_id, tool_name=call.name, outcome="error" if error else "success").inc()
         TOOL_LATENCY_SECONDS.labels(tenant_id=self._tenant_id, tool_name=call.name).observe(execution_time_ms / 1000)
 
         response = {"error": error} if error else {"result": result}
-        await self._gemini.send_tool_response(call_id=call.id, name=call.name, response=response)
+        await self._reply_to_tool_call(call, response)
 
     async def _handle_transfer_to_human(self, call: ToolCallRequest) -> None:
         """PROP-503/504: dispatches the pre-transfer SMS to the broker
@@ -810,11 +895,7 @@ class CallOrchestrator:
 
         if self._lk_api is None or self._broker_phone_number is None or self._caller_identity is None:
             logger.warning("Transfer requested but not configured for this call -- lk_api/broker_phone_number/caller_identity missing")
-            await self._gemini.send_tool_response(
-                call_id=call.id,
-                name=call.name,
-                response={"error": "Human transfer is not available for this call"},
-            )
+            await self._reply_to_tool_call(call, {"error": "Human transfer is not available for this call"})
             return
 
         try:
@@ -855,7 +936,7 @@ class CallOrchestrator:
             level="ERROR" if "error" in response else "INFO",
         )
         HUMAN_TRANSFERS.labels(tenant_id=self._tenant_id, outcome="error" if "error" in response else "success").inc()
-        await self._gemini.send_tool_response(call_id=call.id, name=call.name, response=response)
+        await self._reply_to_tool_call(call, response)
 
     async def _switch_to_fallback(self) -> bool:
         """PROP-501/502: builds a fresh cascaded fallback session (via the

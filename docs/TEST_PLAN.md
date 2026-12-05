@@ -55,7 +55,7 @@ over. `DATABASE_URL` **must** use `propview_app`, never `postgres`:
 a superuser bypasses RLS unconditionally, so every tenant-isolation test
 passes *vacuously*.
 
-Current baseline: **136 passing** across orchestrator (93), tool-router (36)
+Current baseline: **153 passing** across orchestrator (110), tool-router (36)
 and prompts (7); the remaining suites are covered by CI.
 
 Known not covered, deliberately: `services/audio-pipeline` needs a compiled
@@ -142,6 +142,22 @@ Do not improvise. Each line targets something specific:
 
 ### After hanging up, check all of these
 
+Postgres runs in Docker, so you need neither `psql` installed nor a
+connection string. From any terminal:
+
+```bash
+docker exec -it propview-pg psql -U postgres -d propview_dev
+```
+
+That drops you at a `propview_dev=#` prompt: paste SQL, end it with `;`,
+press Enter. `\q` quits. For a one-off without entering the shell, append
+`-c "SELECT ...;"` to the same command.
+
+**`-U postgres` is right here and wrong everywhere else.** As superuser it
+bypasses RLS, so you see every tenant's rows -- what you want when
+eyeballing a call by hand. The application's own `DATABASE_URL` must still
+use `propview_app`, or tenant-isolation tests pass vacuously.
+
 ```sql
 -- what was actually said, and in what order
 SELECT turn_index, speaker, left(text,120) FROM conversation_turns
@@ -165,9 +181,24 @@ SELECT DISTINCT call_id, min(created_at) FROM conversation_turns
  GROUP BY call_id ORDER BY min(created_at) DESC LIMIT 5;
 ```
 
+**`created_at` is not when the tool ran.** Everything is persisted in one
+batch at hang-up, so every row in a call shares an identical timestamp.
+Order by `id`, never by time.
+
+**A latency of `0` is not an error.** Windows' clock granularity is
+15.625ms and every latency here is a multiple of it, so anything faster
+than one tick reads as zero.
+
 **Read the arguments, not just the status codes.** Every failed search in the
 2026-12-01 call returned HTTP 200. The defect was in `{'property_type':
 'land'}`, which no status code would ever have shown.
+
+**The same tool twice with identical arguments** used to mean the agent
+spoke its sentence twice (2026-12-05). Since the batching fix, check the
+worker log's `tool_execution_completed` events: `batch_size` > 1 means one
+batched `toolCall` message, now answered with a single reply; two entries
+with `batch_size: 1` mean the model genuinely asked twice, which is a
+prompt question, not a protocol one.
 
 ## Tier 5 — scripted scenario battery, ~30 minutes, real Gemini key
 
@@ -208,18 +239,30 @@ question.
 
 ## Currently unverified, ranked
 
-1. **Caller turn ordering over SIP audio.** In the 2026-12-01 call every
-   caller utterance landed in a *single* turn at the end, after all agent
-   turns. The caller `finished` marker behaves differently over 8 kHz
-   telephony than over browser audio. **This gates Fair Housing
-   enforcement**, which is triggered by exactly that marker — so the
-   compliance feature is of unknown reliability on the only transport that
-   matters. Highest priority.
-2. **Fair Housing redirect on a real call.** Never once observed live. Step 5
-   of the scripted call above is the cheapest way to find out.
-3. **Agent self-repetition.** The same call shows literal duplication in the
-   transcript (`"...at the moment.I'm sorry, but I..."`), audible as
-   stuttering. Gemini-side or transcript-buffer-side is undetermined.
+1. **Caller turn ordering — cause found 2026-12-05, fix not yet heard
+   live.** Every caller utterance landing in one turn was *not* a SIP or
+   8 kHz effect: the 2026-12-05 WebRTC call stored the same two-row shape,
+   every caller utterance concatenated into one row and every agent
+   utterance into the other. The cause was in `gemini_live_client.py`,
+   which yielded a transcript chunk only `if ... .text`. The
+   end-of-utterance marker is a message of its own carrying `finished`
+   and **no text**, so it was dropped and `finished` never reached any
+   consumer. Three features key off that marker and therefore never ran:
+   per-turn transcripts, the `ack_*` filler, and the Fair Housing check.
+   Fixed; confirm on the next call that `conversation_turns` holds one row
+   per utterance.
+2. **Fair Housing redirect on a real call.** Never once observed live, and
+   item 1 explains why it *could not* have been: its trigger was never
+   delivered. The deterministic filter has had no live exercise at all.
+   Step 5 of the scripted call is now genuinely worth running.
+3. **Agent self-repetition — cause found and fixed 2026-12-05.** The
+   2026-12-05 call repeated a whole sentence about matching properties.
+   `tool_invocations` showed `search_properties` run twice with identical
+   arguments, and `check_calendar_slots` twice after it. Gemini batches
+   parallel calls into one `toolCall` message and expects all responses
+   back together; the orchestrator replied one at a time, so the model
+   generated a turn per response. Fixed by buffering a batch and replying
+   once. Confirm by ear, and via `batch_size` in the worker log.
 4. **`transfer_to_human_agent`.** Cannot be tested until a second line
    exists — the DID cannot be its own transfer target.
 5. **Calendar booking.** 422s by design until a real Google OAuth refresh
