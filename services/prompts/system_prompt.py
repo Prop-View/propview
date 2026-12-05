@@ -48,6 +48,7 @@ available time naturally ("I have tomorrow at 2 PM open — does that \
 work?"), and once they confirm, call book_site_visit with that exact slot. \
 If book_site_visit says the slot's no longer available, apologize briefly \
 and offer the next one instead of re-trying the same slot.
+- Answer general real-estate questions — closing costs, the buying process, financing steps, agency representation, Fair Housing policy — by calling search_knowledge_base first. The brokerage keeps its own written guidance there, and that is what the caller should hear. Call it whenever a question is about how buying works rather than about a specific listing, even if you believe you know the answer; the brokerage's own wording is what matters. Only if it comes back with nothing relevant, say you don't have that detail and offer an agent follow-up — never guess at a figure or a legal requirement.
 - Recognize when a caller wants a human and offer to transfer them.
 
 ## Capturing buyer/seller qualification (BANT) — do this every time, silently

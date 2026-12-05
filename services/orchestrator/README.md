@@ -151,13 +151,14 @@ best and 8.8s at worst (see §18 of the repo root's working notes). To a
 caller, several seconds of nothing is indistinguishable from a dropped
 call, and they start talking over the answer when it finally arrives.
 
-`_start_ack_filler` arms on the caller's `finished` transcript marker —
-the same signal the Fair Housing filter already trusts for "this
-utterance is complete". That costs a server round trip, so the clip
-lands later than a purely local detector would manage; it is used
-because it is the signal that already exists, and it still beats the
-silence. Worth revisiting if the VAP sidecar grows a trustworthy
-speech-*offset* event. It is disarmed by the first real audio frame, by
+`_start_ack_filler` arms on the **VAP sidecar's speech-offset event**.
+It used to arm on the caller's `finished` transcript marker, on the
+reasoning that it was the signal that already existed and the Fair
+Housing filter already trusted it. The 2026-12-05 Tier 4 call proved
+that marker **is never sent on `gemini-3.8-live`**, so neither the ack
+filler nor the Fair Housing check had ever run once. The local detector
+is both the signal that genuinely exists and the faster one — no server
+round trip. It is disarmed by the first real audio frame, by
 a tool call taking over with its own set, by barge-in (reactive or
 predictive), or by Fair Housing enforcement — so a fast turn plays
 nothing at all, and only one filler is ever armed on the AudioSource.
@@ -271,8 +272,8 @@ sentence, and `finished` by definition only arrives once it is over. It
 arms on `speech_started`, and plays only if the caller is still going
 `DEFAULT_BACKCHANNEL_DELAY_SECONDS` (4.0s) later -- so short answers
 stay silent. At most one cue per utterance. Disarmed by `speech_ended`,
-by the caller's `finished` marker (the ack filler owns the gap from
-there), by the agent starting to speak, and by Fair Housing enforcement.
+by the caller's VAD speech-offset event (the ack filler owns the gap
+from there), by the agent starting to speak, and by Fair Housing enforcement.
 `backchannel_delay_seconds=None` disables it.
 
 **Needs a real call to judge, and one risk is worth watching**: on a SIP

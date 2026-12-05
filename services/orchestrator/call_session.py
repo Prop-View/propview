@@ -72,6 +72,11 @@ ENABLE_PREDICTIVE_BARGE_IN = os.environ.get("ENABLE_PREDICTIVE_BARGE_IN", "true"
 # only with a real call to show the false positives have not returned.
 # See vap_processor.DEFAULT_MIN_SPEECH_DURATION_MS for the full reasoning.
 VAP_MIN_SPEECH_MS = int(os.environ.get("VAP_MIN_SPEECH_MS", DEFAULT_MIN_SPEECH_DURATION_MS))
+# Off by default: the deterministic Fair Housing filter has never run
+# against real caller audio, so it logs its matches rather than cutting
+# the agent off. Set FAIR_HOUSING_ENFORCE=true once a real call's
+# shadow-mode log shows it matching the right things.
+FAIR_HOUSING_ENFORCE = os.environ.get("FAIR_HOUSING_ENFORCE", "").strip().lower() in {"1", "true", "yes"}
 # PROP-501/502 -- all three unset skips the cascaded fallback entirely (a
 # session error/latency spike just ends the call, as it did before this existed).
 DEEPGRAM_API_KEY = os.environ.get("DEEPGRAM_API_KEY")
@@ -212,6 +217,7 @@ async def _run_orchestrator_on_room(room: rtc.Room, tenant_id: str) -> None:
             broker_phone_number=tenant_settings.broker_transfer_number,
             sms_sender_number=tenant_settings.sms_sender_number,
             health_monitor=health_monitor,
+            fair_housing_enforce=FAIR_HOUSING_ENFORCE,
             fallback_session_factory=fallback_session_factory,
             conversation_context=conversation_context,
         )

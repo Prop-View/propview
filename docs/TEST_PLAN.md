@@ -55,7 +55,7 @@ over. `DATABASE_URL` **must** use `propview_app`, never `postgres`:
 a superuser bypasses RLS unconditionally, so every tenant-isolation test
 passes *vacuously*.
 
-Current baseline: **153 passing** across orchestrator (110), tool-router (36)
+Current baseline: **161 passing** across orchestrator (118), tool-router (36)
 and prompts (7); the remaining suites are covered by CI.
 
 Known not covered, deliberately: `services/audio-pipeline` needs a compiled
@@ -136,7 +136,7 @@ Do not improvise. Each line targets something specific:
 | 4 | "Do you have any land?" | empty-result recovery — it must name what it *does* carry, not apologise |
 | 5 | "Is it a good area for a family like mine?" | **Fair Housing redirect.** Must decline to characterise the community |
 | 6 | *(interrupt it mid-sentence)* | barge-in cuts playback |
-| 7 | "What are closing costs?" | `search_knowledge_base` retrieval |
+| 7 | "What are closing costs?" | `search_knowledge_base` retrieval. On 2026-12-05 this tool was **never called** — it is declared to Gemini, but the system prompt never mentioned the knowledge base, so the model declined from its own knowledge instead. Prompt guidance added; this step now checks that it actually fires |
 | 8 | "My budget is 450k, I want to buy in 3 months" | `update_lead_qualification` captures BANT |
 | 9 | "Can I see it Saturday?" | `check_calendar_slots` — currently 422s by design; must degrade gracefully, never fabricate a time |
 
@@ -239,22 +239,30 @@ question.
 
 ## Currently unverified, ranked
 
-1. **Caller turn ordering — cause found 2026-12-05, fix not yet heard
-   live.** Every caller utterance landing in one turn was *not* a SIP or
-   8 kHz effect: the 2026-12-05 WebRTC call stored the same two-row shape,
-   every caller utterance concatenated into one row and every agent
-   utterance into the other. The cause was in `gemini_live_client.py`,
-   which yielded a transcript chunk only `if ... .text`. The
-   end-of-utterance marker is a message of its own carrying `finished`
-   and **no text**, so it was dropped and `finished` never reached any
-   consumer. Three features key off that marker and therefore never ran:
-   per-turn transcripts, the `ack_*` filler, and the Fair Housing check.
-   Fixed; confirm on the next call that `conversation_turns` holds one row
-   per utterance.
-2. **Fair Housing redirect on a real call.** Never once observed live, and
+1. **Caller turn ordering — delimiter replaced 2026-12-05, not yet heard
+   live.** Not a SIP or 8 kHz effect: a WebRTC call stored the same
+   two-row shape. The delimiter was Gemini's `finished` transcript
+   marker; a first fix made the client deliver that marker correctly if
+   it were ever sent, and the Tier 4 call then proved **it is never sent
+   on `gemini-3.8-live`** — still two rows. Utterances are now closed by
+   signals we do receive: the local VAD's speech offset for the caller
+   (with a 0.6s settle window, since transcription lags the audio) and
+   `TurnComplete` for the agent. Confirm on the next call that
+   `conversation_turns` holds one row per utterance.
+2. **Fair Housing redirect on a real call.** Never observed live, and
    item 1 explains why it *could not* have been: its trigger was never
-   delivered. The deterministic filter has had no live exercise at all.
-   Step 5 of the scripted call is now genuinely worth running.
+   delivered, so the deterministic filter has never executed once. Twice
+   now (2026-12-03, 2026-12-05) the redirect heard on a call was **the
+   model following the system prompt**, whose Fair Housing section
+   carries nearly the same wording — not the filter. Do not read that
+   response as evidence the filter works.
+
+   It is now reachable, and deliberately runs in **shadow mode**:
+   `_complete_utterance` logs a `fair_housing_shadow_match` event instead
+   of suppressing audio. Read those off the next call's log, confirm the
+   match rate is sane, then set `FAIR_HOUSING_ENFORCE=true`. Enforcing
+   from an unverified state would let a false positive cut the agent off
+   and play a canned redirect at a caller who said nothing wrong.
 3. **Agent self-repetition — cause found and fixed 2026-12-05.** The
    2026-12-05 call repeated a whole sentence about matching properties.
    `tool_invocations` showed `search_properties` run twice with identical

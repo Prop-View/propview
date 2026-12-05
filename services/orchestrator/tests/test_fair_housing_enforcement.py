@@ -31,7 +31,11 @@ def orchestrator(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> CallOrchest
     _write_response_clip(clip_path)
     monkeypatch.setattr("orchestrator.FAIR_HOUSING_AUDIO_PATH", clip_path)
 
-    orch = CallOrchestrator(room=FakeRoom(), gemini_session=MagicMock())
+    # These tests are about enforcement specifically, so they opt in.
+    # The production default is shadow mode (FAIR_HOUSING_ENFORCE): the
+    # filter had never executed on a real call, because the signal it
+    # keyed off is never sent -- see tests/test_utterance_delimiting.py.
+    orch = CallOrchestrator(room=FakeRoom(), gemini_session=MagicMock(), fair_housing_enforce=True)
     source = MagicMock()
     source.capture_frame = AsyncMock()
     orch._publish_source = source
@@ -56,17 +60,21 @@ async def test_only_finished_caller_transcript_can_trigger_redirect(orchestrator
 
 @pytest.mark.asyncio
 async def test_non_steering_caller_question_does_not_trigger_redirect(orchestrator: CallOrchestrator) -> None:
-    # Async because an ordinary caller turn now arms the ack filler, which
+    # Async because an ordinary caller turn arms the ack filler, which
     # schedules a task -- _record_transcript_chunk is sync but is only ever
     # called from inside the event loop in production.
     orchestrator._record_transcript_chunk(
         TranscriptChunk(speaker="caller", text="Is there a church nearby?", finished=True)
     )
+    # The ack is armed by the VAD's speech offset, not by the transcript
+    # marker, which gemini-3.8-live never sends.
+    orchestrator._on_caller_speech_ended()
 
     orchestrator._publish_source.clear_queue.assert_not_called()
     assert orchestrator._fair_housing_response_task is None
     assert orchestrator._ack_filler is not None  # a normal turn gets the latency bridge
     orchestrator._stop_ack_filler()
+    orchestrator._cancel_utterance_settle()
 
 
 @pytest.mark.asyncio

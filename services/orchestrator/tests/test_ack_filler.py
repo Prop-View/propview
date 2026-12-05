@@ -40,7 +40,16 @@ def orchestrator() -> CallOrchestrator:
 
 
 def _caller_finished(orch: CallOrchestrator, text: str = "Do you have anything in Round Rock?") -> None:
-    orch._record_transcript_chunk(TranscriptChunk(speaker="caller", text=text, finished=True))
+    """The caller stops talking.
+
+    The trigger is the local VAD's speech-offset event, not Gemini's
+    `finished` transcript marker. These tests used to drive the marker,
+    which is why they passed while the ack filler had in fact never
+    armed on a single real call: `gemini-3.8-live` never sends it. See
+    tests/test_utterance_delimiting.py.
+    """
+    orch._record_transcript_chunk(TranscriptChunk(speaker="caller", text=text, finished=False))
+    orch._on_caller_speech_ended()
 
 
 async def _drain(orch: CallOrchestrator) -> None:

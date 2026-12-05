@@ -99,6 +99,26 @@ DEFAULT_FILLER_DELAY_SECONDS = 0.5  # plan's threshold for "tool calls expected 
 # triggers on turns that are genuinely slower than usual.
 DEFAULT_ACK_DELAY_SECONDS = 1.2
 
+# How long to wait after the caller stops speaking before treating their
+# utterance as complete.
+#
+# The delimiter used to be Gemini's own `finished` transcript marker.
+# That marker never arrives on gemini-3.8-live -- proven on the
+# 2026-12-05 Tier 4 call, where a whole conversation still persisted as
+# two rows (every caller utterance in one, every agent utterance in the
+# other) after a fix that made the client deliver the marker correctly
+# if it were ever sent. Three features keyed off it and so had never
+# once run: per-turn transcripts, the ack filler, and the Fair Housing
+# check.
+#
+# The local VAD's speech offset is the signal that actually exists. It
+# needs a settle window because transcription lags the audio: flushing
+# the instant speech stops would cut the tail of the utterance and
+# misattribute it to the next one. Cancelled if the caller resumes
+# within the window, which is what makes a mid-sentence breath not a
+# turn boundary.
+DEFAULT_UTTERANCE_SETTLE_SECONDS = 0.6
+
 # Backchannel: the short "mm-hmm" a human listener makes *while* the
 # other person is still talking. Without it the agent is perfectly,
 # unnervingly silent through a long caller turn, and callers start asking
@@ -181,6 +201,8 @@ class CallOrchestrator:
         conversation_context: ConversationContextStore | None = None,
         greet_on_connect: bool = True,
         backchannel_delay_seconds: float | None = DEFAULT_BACKCHANNEL_DELAY_SECONDS,
+        utterance_settle_seconds: float = DEFAULT_UTTERANCE_SETTLE_SECONDS,
+        fair_housing_enforce: bool = False,
     ):
         self._room = room
         self._gemini = gemini_session
@@ -264,6 +286,13 @@ class CallOrchestrator:
         # Responses accumulated for one batched `toolCall` message, held
         # back until the batch is complete -- see _handle_tool_call_event.
         self._pending_tool_responses: list[ToolResponse] = []
+        self._utterance_settle_seconds = utterance_settle_seconds
+        self._utterance_settle_task: asyncio.Task | None = None
+        # Shadow mode by default: the deterministic Fair Housing filter
+        # has never run against real caller audio, because the signal it
+        # keyed off was never delivered. It logs its matches until a real
+        # call shows the match rate is right. See _complete_utterance.
+        self._fair_housing_enforce = fair_housing_enforce
 
     async def start(self) -> None:
         self._telemetry.start()
@@ -367,8 +396,10 @@ class CallOrchestrator:
                         if speech_event.kind == "speech_started":
                             self._handle_predictive_speech_start()
                             self._start_backchannel()
+                            self._cancel_utterance_settle()  # same utterance, still going
                         else:
                             self._stop_backchannel()
+                            self._on_caller_speech_ended()
                 await self._send_audio_with_fallback(pcm16_bytes)
         except asyncio.CancelledError:
             raise
@@ -464,6 +495,7 @@ class CallOrchestrator:
                 await self._publish_source.capture_frame(frame)
             elif isinstance(event, TurnComplete):
                 logger.debug("Gemini turn complete")
+                self._complete_utterance("agent")
                 self._suppress_gemini_audio = False
                 if self._fair_housing_response_task is None or self._fair_housing_response_task.done():
                     self._agent_speaking = False
@@ -563,22 +595,67 @@ class CallOrchestrator:
         # that utterance complete.
         self._transcript_buffer[chunk.speaker] += chunk.text
         if chunk.finished:
+            # Kept for the day Gemini starts sending this again, and for
+            # any other session type that does. It is not relied on: see
+            # DEFAULT_UTTERANCE_SETTLE_SECONDS.
             if chunk.speaker == "caller":
-                self._stop_backchannel()  # they stopped; the ack filler owns the gap now
-            completed_text = self._transcript_buffer[chunk.speaker]
-            self._flush_transcript_buffer(chunk.speaker)
-            if not completed_text:
-                # A `finished` marker with nothing buffered: the utterance
-                # was already flushed (a barge-in flushes early). There is
-                # no new caller speech to screen or to acknowledge, and
-                # arming an ack here would talk over whatever follows.
-                return
-            if chunk.speaker == "caller":
-                redirect = check_fair_housing(completed_text)
-                if redirect is not None:
-                    self._start_fair_housing_response(redirect)
-                    return  # the redirect is the response; an ack on top of it would double-speak
-                self._start_ack_filler()
+                self._stop_backchannel()
+                self._cancel_utterance_settle()
+            self._complete_utterance(chunk.speaker)
+
+    def _on_caller_speech_ended(self) -> None:
+        """The local VAD says the caller stopped. Arm the acknowledgement
+        now -- it needs no text -- but give the transcript a moment to
+        catch up before closing the utterance."""
+        self._start_ack_filler()
+        self._cancel_utterance_settle()
+        self._utterance_settle_task = asyncio.create_task(self._settle_caller_utterance())
+        self._tasks.append(self._utterance_settle_task)
+
+    def _cancel_utterance_settle(self) -> None:
+        task = self._utterance_settle_task
+        if task is None:
+            return
+        self._utterance_settle_task = None
+        task.cancel()
+
+    async def _settle_caller_utterance(self) -> None:
+        try:
+            await asyncio.sleep(self._utterance_settle_seconds)
+        except asyncio.CancelledError:
+            return  # the caller resumed -- one utterance, not two
+        self._utterance_settle_task = None
+        self._complete_utterance("caller")
+
+    def _complete_utterance(self, speaker: str) -> None:
+        """Close one speaker's utterance: flush it as its own turn, and
+        for the caller run the compliance screen over the finished text.
+
+        A no-op when nothing is buffered, so every delimiter that can
+        fire for the same utterance (VAD offset, a late `finished`, a
+        barge-in flush) is safe to call without checking."""
+        completed_text = self._transcript_buffer[speaker]
+        self._flush_transcript_buffer(speaker)
+        if not completed_text or speaker != "caller":
+            return
+        redirect = check_fair_housing(completed_text)
+        if redirect is None:
+            return
+        if not self._fair_housing_enforce:
+            # Shadow mode: the filter has never run against real caller
+            # audio, because its trigger was never delivered. Record what
+            # it *would* have done so the match rate can be read off a
+            # real call before it is allowed to cut a caller off.
+            logger.warning("Fair Housing match (shadow mode -- not enforcing): %r", completed_text)
+            log_event(
+                "fair_housing_shadow_match",
+                self._room.name,
+                payload={"text": completed_text},
+                level="WARNING",
+            )
+            return
+        self._stop_ack_filler()  # the redirect is the response; an ack on top would double-speak
+        self._start_fair_housing_response(redirect)
 
     def _start_ack_filler(self) -> None:
         """Bridge the gap between the caller finishing a sentence and

@@ -56,6 +56,16 @@ TTS_SYSTEM_INSTRUCTION = (
     "Say only the script."
 )
 
+# Anchors a one-word clip to the register the voice uses in conversation.
+# Without it the model reads an isolated interjection as a standalone
+# exclamation, which lands well outside its own speaking pitch.
+ACK_DELIVERY_NOTE = (
+    " This line is a quiet back-channel murmur, the sound a listener makes "
+    "in the middle of someone else's sentence. Keep it level and low-key, "
+    "at exactly the pitch and volume of your ordinary speaking voice -- "
+    "never bright, surprised, or exclaimed."
+)
+
 # Played when a *tool call* runs long. The agent has already started the
 # turn, so these can commit to an action ("let me check").
 TOOL_PHRASES = [
@@ -76,6 +86,21 @@ ACK_PHRASES = [
     "Right.",
     "Got it.",
 ]
+
+# A lone interjection is the hardest thing here to render consistently.
+# A whole sentence gives Gemini enough context to settle into the voice's
+# normal register; "Okay." on its own does not, and the pitch of a 0.4s
+# one-word clip drifts far more between renders than a 2s sentence does
+# (the same per-generation variance that decided the Gacrux/Kore voice
+# question). On the 2026-12-05 call one ack was audibly "a completely
+# different voice" mid-conversation.
+#
+# Measured on the clips in use at the time: the acks spanned 179-289 Hz
+# while the tool clips, which are full sentences in the same voice, sat
+# at 205-245 Hz. So the ack set is checked against the register the tool
+# clips establish, and an outlier is re-rendered rather than shipped.
+ACK_PITCH_TOLERANCE_HZ = 35
+ACK_PITCH_ATTEMPTS = 4
 
 # A sample counts as silence below this absolute PCM16 amplitude (~0.3% of
 # full scale). Gemini pads turns with near-silence; for an ack clip that
@@ -105,13 +130,50 @@ def _trim_silence(pcm: bytes) -> bytes:
     return trimmed.tobytes()
 
 
-async def _speak(phrase: str, voice_name: str, model: str | None) -> bytes:
+def median_f0_hz(pcm: bytes) -> float | None:
+    """Median fundamental frequency, by autocorrelation over voiced
+    frames. An objective stand-in for "does this sound like the same
+    speaker" -- this script cannot listen to its own output, and a human
+    only notices a mismatched clip once it has reached a real caller."""
+    import array
+
+    samples = array.array("h")
+    samples.frombytes(pcm)
+    if sys.byteorder == "big":
+        samples.byteswap()
+
+    window = int(SAMPLE_RATE_HZ * 0.04)
+    hop = int(SAMPLE_RATE_HZ * 0.02)
+    min_lag = int(SAMPLE_RATE_HZ / 400)  # 400 Hz ceiling
+    max_lag = int(SAMPLE_RATE_HZ / 70)  # 70 Hz floor
+    pitches = []
+    for start in range(0, max(0, len(samples) - window), hop):
+        frame = samples[start : start + window]
+        energy = sum(v * v for v in frame) / len(frame)
+        if energy < 2_000_000:
+            continue  # unvoiced or silent -- no pitch to measure
+        mean = sum(frame) / len(frame)
+        centred = [v - mean for v in frame]
+        best_lag, best = 0, 0.0
+        for lag in range(min_lag, min(max_lag, len(centred) - 1)):
+            score = sum(centred[i] * centred[i + lag] for i in range(0, len(centred) - lag, 2))
+            if score > best:
+                best, best_lag = score, lag
+        if best_lag:
+            pitches.append(SAMPLE_RATE_HZ / best_lag)
+    if not pitches:
+        return None
+    pitches.sort()
+    return pitches[len(pitches) // 2]
+
+
+async def _speak(phrase: str, voice_name: str, model: str | None, is_ack: bool = False) -> bytes:
     """One connect-speak-disconnect round trip. A fresh session per phrase
     keeps each clip free of conversational carry-over from the last one."""
     audio = bytearray()
     async with GeminiLiveSession(
         model=model,
-        system_instruction=TTS_SYSTEM_INSTRUCTION,
+        system_instruction=TTS_SYSTEM_INSTRUCTION + (ACK_DELIVERY_NOTE if is_ack else ""),
         voice_name=voice_name,
     ) as session:
         await session.send_text(phrase)
@@ -137,27 +199,85 @@ async def _generate(kinds: list[str], voice_name: str, model: str | None, dry_ru
         "ack": (ACK_PREFIX, ACK_PHRASES),
     }
     failures = 0
+    reference_hz: float | None = None
     for kind in kinds:
         prefix, phrases = sets[kind]
+        is_ack = kind == "ack"
+        if is_ack and not dry_run:
+            reference_hz = reference_hz or _reference_pitch_from_disk()
+            if reference_hz is None:
+                print("  (no tool clips to set a reference pitch -- acks generated unchecked)")
+            else:
+                print(f"  reference pitch {reference_hz:.0f} Hz (+/-{ACK_PITCH_TOLERANCE_HZ})")
+        rendered: list[float] = []
         for index, phrase in enumerate(phrases, start=1):
             path = FILLER_DIR / f"{prefix}{index}.wav"
             if dry_run:
                 print(f"  would write {path.name:<16} <- {phrase!r}")
                 continue
-            try:
-                pcm = _trim_silence(await _speak(phrase, voice_name, model))
-            except Exception as exc:  # one bad phrase should not lose the rest
-                print(f"  FAILED {path.name}: {exc}")
+
+            # An ack that lands outside the voice's conversational
+            # register is re-rendered: pitch varies between renders, so
+            # another attempt is a real chance at a better one.
+            attempts = ACK_PITCH_ATTEMPTS if (is_ack and reference_hz) else 1
+            best_pcm, best_hz, best_miss = None, None, None
+            error: Exception | None = None
+            for attempt in range(1, attempts + 1):
+                try:
+                    pcm = _trim_silence(await _speak(phrase, voice_name, model, is_ack=is_ack))
+                except Exception as exc:  # one bad phrase should not lose the rest
+                    error = exc
+                    break
+                if not pcm:
+                    continue
+                hz = median_f0_hz(pcm)
+                miss = abs(hz - reference_hz) if (hz and reference_hz) else 0.0
+                if best_miss is None or miss < best_miss:
+                    best_pcm, best_hz, best_miss = pcm, hz, miss
+                if miss <= ACK_PITCH_TOLERANCE_HZ:
+                    break
+                print(f"    {path.name} attempt {attempt}: {hz:.0f} Hz, {miss:.0f} Hz off -- re-rendering")
+
+            if error is not None:
+                print(f"  FAILED {path.name}: {error}")
                 failures += 1
                 continue
-            if not pcm:
+            if not best_pcm:
                 print(f"  FAILED {path.name}: Gemini returned no audio")
                 failures += 1
                 continue
-            _write_wav(path, pcm)
-            seconds = len(pcm) / 2 / SAMPLE_RATE_HZ
-            print(f"  {path.name:<16} {seconds:5.2f}s  {phrase!r}")
+
+            _write_wav(path, best_pcm)
+            seconds = len(best_pcm) / 2 / SAMPLE_RATE_HZ
+            pitch_note = f"{best_hz:5.0f} Hz" if best_hz else "  -- Hz"
+            flag = ""
+            if best_miss and best_miss > ACK_PITCH_TOLERANCE_HZ:
+                # Kept, because a missing clip is worse than a mismatched
+                # one -- but said plainly, so it gets listened to.
+                flag = f"  <-- still {best_miss:.0f} Hz off, check by ear"
+            print(f"  {path.name:<16} {seconds:5.2f}s  {pitch_note}  {phrase!r}{flag}")
+            if best_hz:
+                rendered.append(best_hz)
+
+        if kind == "tool" and rendered:
+            rendered.sort()
+            reference_hz = rendered[len(rendered) // 2]
     return failures
+
+
+def _reference_pitch_from_disk() -> float | None:
+    """The tool clips are full sentences in the same voice, so they show
+    what its ordinary speaking register actually is."""
+    pitches = []
+    for path in sorted(FILLER_DIR.glob(f"{TOOL_PREFIX}*.wav")):
+        with wave.open(str(path), "rb") as w:
+            hz = median_f0_hz(w.readframes(w.getnframes()))
+        if hz:
+            pitches.append(hz)
+    if not pitches:
+        return None
+    pitches.sort()
+    return pitches[len(pitches) // 2]
 
 
 def main() -> int:
