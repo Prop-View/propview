@@ -1,4 +1,4 @@
-# Common buyer questions
+# Common buyer questions — buying a home in Texas
 
 ## How much do I need for a down payment?
 

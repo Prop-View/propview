@@ -34,7 +34,15 @@ def _get_client() -> genai.Client:
 
 class SearchKnowledgeBaseArgs(BaseModel):
     query: str
-    limit: int = Field(3, ge=1, le=10)
+    # 5, not 3: on call 005 the one chunk carrying a closing-cost figure
+    # ranked 4th and the agent truthfully said it had no figures. The
+    # answer was in the corpus, just below the window. A caller's
+    # question routinely carries a qualifier ("...in Texas") that is
+    # lexically saturated in some other document, which costs the right
+    # chunk a place or two; see db/ingestion/check_retrieval.py for the
+    # measured ranks. Kept well under le=10 because every extra chunk is
+    # context the model has to read past mid-call.
+    limit: int = Field(5, ge=1, le=10)
 
 
 async def search_knowledge_base(

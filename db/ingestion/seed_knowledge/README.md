@@ -47,6 +47,37 @@ Chunks at ~500 chars and embeds each with `gemini-embedding-001` at
 sync with `services/tool-router/tools/search_knowledge_base.py` — a
 mismatch silently returns poor matches rather than erroring.
 
+## Write the H1 so it names the market
+
+Chunks are split on markdown headings and each one is prefixed with
+`Document title > Heading -- `, so a document's H1 is embedded into every
+chunk that comes from it. That makes the H1 the cheapest retrieval lever
+there is, and it is load-bearing when a caller qualifies a question by
+place.
+
+Measured on this corpus with `check_retrieval.py`. "How long does it take
+to close on a house **in Texas**" is answered only by `buyer-faq.md`,
+which did not contain the word "Texas" anywhere — so the Texas-saturated
+`texas-buying-process.md` won every slot and the right chunk sat at
+**rank 5**, outside the window. Changing that file's H1 from `# Common
+buyer questions` to `# Common buyer questions — buying a home in Texas`
+moved it to **rank 1**, and took the suite from 11/12 to **12/12 inside a
+window of 3**.
+
+So: title each document with the market it applies to, especially
+general-purpose FAQs whose body text never names the place. An agency
+operating in more than one market should keep **one document per
+jurisdiction** with the jurisdiction in the H1, rather than one combined
+file — otherwise "closing costs in Oklahoma" and "closing costs in Texas"
+compete for the same chunks and the embedding alone will not reliably tell
+them apart.
+
+Two things not built, flagged here because this is where they would bite:
+hybrid lexical+vector search (a literal match on "Oklahoma" is exact where
+an embedding only approximates), and an explicit jurisdiction column to
+filter on. Either is the real answer at multi-market scale; the H1
+convention is what works today.
+
 Re-running appends rather than replacing; clear prior rows first if you are
 re-ingesting edited content:
 
