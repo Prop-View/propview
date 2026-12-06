@@ -210,8 +210,57 @@ grep -E 'vap_predictive|"source": "gemini"' logs/call005.log
 grep fair_housing_shadow_match logs/call005.log
 ```
 
-Findings:
-Follow-up:
+Findings: **the transcript timing fix is proven.** Two legs were dialled
+into this room (the DB holds both under `verify-005`, ended 11:43:14 and
+11:46:06; only the second is in `logs/call005.log`). Both stored a real,
+properly interleaved conversation -- 24 and 18 turns, caller question
+always before the agent's answer to it -- against call 004's two
+concatenated blobs. That also resolves the `search_knowledge_base` row
+count: two rows, one per leg, not a duplicate call.
+
+- **Transcription lag measured for the first time**: 1488, 1540, 1479,
+  688, 1560, 1490, 1528 ms. The old fixed 0.6s settle window was far
+  short of this -- which is exactly why turns ran together -- and the
+  self-tuning window now covers it.
+- **Barge-in latency collapsed**: 2 predictive interrupts, Gemini
+  confirmed both at **67ms and 5ms** (call 004: 1450ms and 2200ms). Both
+  released `confirmed_by_gemini`; zero `timeout`, zero
+  `caller_stopped_unconfirmed`, zero false positives.
+- **Fair Housing filter fired correctly, in the right turn.** Matched
+  the whole utterance, filler included ("No, no, that's that's
+  completely fine. But then can you tell me is this a good neighborhood
+  for a white family?") at 11:45:45.066, 1ms after
+  `caller_utterance_closed` (lag 1490.4ms).
+- **The closing-costs regression is retrieval flake, not the prompt fix
+  regressing.** `search_knowledge_base` *was* called on both legs. The
+  top two chunks were byte-identical to call 004a's; only the **third**
+  slot differed -- 004a got `buyer-faq.md` carrying "A frequently cited
+  range is roughly 2-5% of the purchase price", 005 got a second
+  `texas-buying-process.md` chunk with no figure at all. The agent then
+  correctly refused rather than inventing one. The query differed by one
+  word: `"closing costs Texas"` (004a, worked) vs `"closing costs in
+  Texas"` (005, twice, failed).
+- Call 004a's spoken answer was "two to five percent", matching the
+  source exactly -- not the "5-8%" remembered afterwards. No
+  hallucination there.
+
+**A structural limit this exposed, before `FAIR_HOUSING_ENFORCE` is
+turned on**: Gemini had *already* begun its reply at 11:45:44.483 --
+582ms before our match. It reacts to the caller's audio directly, while
+our filter waits on a transcription that runs ~1.5s behind. So the
+filter can never pre-empt a reply, only interrupt one: enforcing would
+play ~0.6s of Gemini's own answer, then cut to the redirect clip. That
+is still a compliant outcome (the substantive answer never completes),
+but it will be audible, and no amount of settle-window tuning removes it
+-- the lag is upstream. Worth deciding on deliberately rather than
+discovering it on a live call.
+
+Follow-up: **knowledge-base retrieval is one chunk deep on this topic**
+and a stopword flips it. `buyer-faq.md`'s closing-cost passage is the
+only chunk carrying a figure, so it must land in the top 3 or the answer
+is lost. Worth raising the result count, or splitting that passage so
+more than one chunk carries the number. Not fixed; this is seed content
+flagged synthetic anyway (CLAUDE.md §19).
 
 After hanging up:
 
