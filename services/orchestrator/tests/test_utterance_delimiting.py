@@ -154,3 +154,74 @@ async def test_an_ordinary_question_never_triggers_the_filter():
     orch._complete_utterance("caller")
 
     orch._start_fair_housing_response.assert_not_called()
+
+
+# --- transcription lag: the 2026-12-06 ordering defect ---
+
+
+def _speech_cycle(orch, text: str) -> None:
+    """One caller utterance, with the transcript arriving only *after*
+    the VAD has already called the speech offset -- which is what Gemini
+    actually does."""
+    orch._on_caller_speech_started()
+    orch._on_caller_speech_ended()
+    _say(orch, "caller", text)
+
+
+@pytest.mark.asyncio
+async def test_text_arriving_after_the_offset_still_closes_its_own_utterance():
+    """Gemini's input transcription runs behind its audio. A fixed settle
+    window flushed an empty buffer, so the text landed a turn late and the
+    stored transcript read as though the agent answered before it was
+    asked."""
+    orch = _make(utterance_settle_seconds=0.05)
+
+    _speech_cycle(orch, "I want a house in Dallas")
+    await asyncio.sleep(0.15)
+
+    assert orch._transcript_lines == ["Caller: I want a house in Dallas"]
+
+
+@pytest.mark.asyncio
+async def test_the_settle_window_restarts_while_text_is_still_streaming():
+    """Chunks keep arriving after the offset; the close waits for them
+    rather than cutting the utterance in half."""
+    orch = _make(utterance_settle_seconds=0.08)
+
+    orch._on_caller_speech_started()
+    orch._on_caller_speech_ended()
+    for part in ("I want ", "a house ", "in Dallas"):
+        _say(orch, "caller", part)
+        await asyncio.sleep(0.04)  # each shorter than the window
+    assert orch._transcript_lines == [], "closed before the text finished arriving"
+
+    await asyncio.sleep(0.15)
+    assert orch._transcript_lines == ["Caller: I want a house in Dallas"]
+
+
+@pytest.mark.asyncio
+async def test_a_new_utterance_does_not_absorb_the_previous_one():
+    """If the caller speaks again before the lagging text has been
+    flushed, the two must not merge into one row."""
+    orch = _make(utterance_settle_seconds=5.0)  # long enough that only onset flushes
+
+    _speech_cycle(orch, "Tell me about the first one")
+    orch._on_caller_speech_started()  # next utterance begins
+    _say(orch, "caller", "Is it near a school?")
+    orch._on_caller_speech_ended()
+    await asyncio.sleep(0.05)
+
+    assert orch._transcript_lines[0] == "Caller: Tell me about the first one"
+
+
+@pytest.mark.asyncio
+async def test_the_compliance_check_runs_on_the_text_that_arrived_late():
+    """The whole point: the Fair Housing screen reads the utterance once
+    it is genuinely complete, not an empty buffer."""
+    orch = _make(utterance_settle_seconds=0.05, fair_housing_enforce=True)
+    orch._start_fair_housing_response = MagicMock()
+
+    _speech_cycle(orch, "Is this a good neighborhood for Hispanic families?")
+    await asyncio.sleep(0.15)
+
+    orch._start_fair_housing_response.assert_called_once()

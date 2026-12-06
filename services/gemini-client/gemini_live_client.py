@@ -142,6 +142,7 @@ class GeminiLiveSession:
         system_instruction: str | None = None,
         tools: list[types.Tool] | None = None,
         voice_name: str | None = None,
+        start_sensitivity_high: bool = True,
     ):
         self._client = genai.Client(api_key=api_key or os.environ["GEMINI_API_KEY"])
         self._model = model or os.environ.get("GEMINI_LIVE_MODEL", DEFAULT_MODEL)
@@ -162,11 +163,33 @@ class GeminiLiveSession:
                 )
             )
 
+        # Gemini runs its own server-side VAD to decide when the caller
+        # has interrupted. Left unconfigured it used defaults, and on the
+        # 2026-12-06 call its `interrupted` event arrived **1450ms and
+        # 2200ms after** our local VAD saw the same speech -- the whole
+        # of which the agent spends still talking over the caller.
+        #
+        # Raising start sensitivity asks Gemini to call speech earlier.
+        # It cannot be verified from here (the latency is a property of
+        # Google's detector, not of this code), so the gap between our
+        # `vap_predictive` and Gemini's `interrupted` in the structured
+        # log is the measurement: compare it against the numbers above.
+        # `start_sensitivity_high=False` restores the previous default
+        # so the two are comparable on consecutive calls.
+        realtime_input_config = None
+        if start_sensitivity_high:
+            realtime_input_config = types.RealtimeInputConfig(
+                automatic_activity_detection=types.AutomaticActivityDetection(
+                    start_of_speech_sensitivity=types.StartSensitivity.START_SENSITIVITY_HIGH,
+                ),
+            )
+
         self._config = types.LiveConnectConfig(
             response_modalities=["AUDIO"],
             system_instruction=system_instruction,
             tools=tools,
             speech_config=speech_config,
+            realtime_input_config=realtime_input_config,
             input_audio_transcription=types.AudioTranscriptionConfig(),
             output_audio_transcription=types.AudioTranscriptionConfig(),
             session_resumption=types.SessionResumptionConfig(),

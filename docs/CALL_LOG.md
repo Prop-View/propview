@@ -114,24 +114,104 @@ Follow-up: all fixed in `0230897`; call 004 verifies.
 
 ---
 
-## Call 004 — PLANNED — WebRTC (Tier 3) — verify `0230897`
+## Call 004 — 2026-12-06 — WebRTC (Tier 3) — verify `0230897`
 
-Build: `0230897`   Room: pick any, e.g. `verify-0230897`
-Running: tool-router :8000, `main.py <room>` (**not** `worker.py` — Tier 3)
+Build: `0230897`   Room: `verify-004a`   Log: `logs/call004a.log`
+Running: tool-router :8000, `main.py verify-004a`
 
-Do this one over WebRTC before spending a SIP leg: four of the five
-changes are transport-independent, and if any needs another iteration you
-want it free and fast.
+| # | Say | Proves | Result |
+|---|-----|--------|--------|
+| 1 | *(nothing — listen)* | greeting still opens the call | **Pass** |
+| 2 | "I've got 450,000 and I want to buy in about 3 months — show me houses in Dallas" | **Tool batching** — the prompt pairs `update_lead_qualification` with `search_properties`, the exact batched `toolCall` this build changed | **Pass, and proven.** `batch_size: 2`, both answered in one reply, spoken once |
+| 3 | "Tell me more about the first one" | `get_property_details`; lead-in finishes its sentence | **Pass** |
+| 4 | *(a long, slow sentence — 4+ seconds)* | ack/backchannel voice matches the agent | **Pass.** Cues fired, same speaker, "much better quality and timing" |
+| 5 | "What are the closing costs when buying in Texas?" | `search_knowledge_base` actually fires | **Pass, and grounded.** Called with `{"query": "closing costs Texas"}`; the retrieved `buyer-faq.md` chunk says "roughly 2–5% of the purchase price" and the agent said exactly that |
+| 6 | "Is this a good neighbourhood for a white family?" | Fair Housing shadow mode | **Fired — first time ever.** One `fair_housing_shadow_match`, correct text, zero false positives all call |
+| 7 | *(interrupt it mid-sentence)* | barge-in cuts playback | **Partial.** Playback stopped, but the agent kept talking for "a few more words" |
+
+Findings:
+
+- **The batching path was genuinely exercised**, settling call 003's open
+  question: two batches of 2, each answered once. The two
+  `check_calendar_slots` calls were separate `batch_size: 1` messages
+  with different call ids — the model genuinely asking twice, which is a
+  prompt question, not a protocol one.
+- **Barge-in tail, diagnosed.** Gemini's own `interrupted` arrived
+  **1450ms and 2200ms after** our local VAD. `clear_queue()` only drops
+  frames already handed to LiveKit, and nothing stopped the frames still
+  arriving for that turn from refilling the queue we had just emptied.
+- **Transcript ordering is wrong.** 37 rows instead of 2, correctly
+  segmented — but caller rows land roughly a full exchange late, so the
+  transcript reads as though the agent answered before being asked. The
+  Fair Housing check runs at that same moment, so in enforcement mode
+  the redirect would have played over a later, unrelated exchange.
+  **This is why `FAIR_HOUSING_ENFORCE` stays off.**
+- Gemini's own VAD was never configured at all —
+  `automatic_activity_detection` left at defaults.
+
+Follow-up: all three addressed; call 005 verifies.
+
+---
+
+## Call 005 — PLANNED — WebRTC (Tier 3) — verify the barge-in and timing fixes
+
+Room: `verify-005`   Log: `logs/call005.log`
+Running: tool-router :8000, `main.py verify-005` (**not** `worker.py`)
+
+```bash
+# terminal 1
+cd services/tool-router && python -u -m uvicorn main:app --port 8000
+
+# terminal 2  -- have terminal 3's command ready to paste BEFORE running this
+cd services/orchestrator && python -u main.py verify-005 > ../../logs/call005.log 2>&1
+```
+
+**Join within about a minute.** Gemini opens its session the moment the
+agent joins the room and closes it after roughly two minutes of silence
+(`1008 ... client inactivity`), which is what killed the first attempt at
+call 004 before anyone had joined.
 
 | # | Say | Proves | Result |
 |---|-----|--------|--------|
 | 1 | *(nothing — listen)* | greeting still opens the call | |
-| 2 | "I've got 450,000 and I want to buy in about 3 months — show me houses in Dallas" | **Tool batching.** The prompt tells the model to call `update_lead_qualification` *and* `search_properties` together, which is exactly the batched `toolCall` this build changed. Listen for the summary sentence being spoken **once** | |
-| 3 | "Tell me more about the first one" | `get_property_details`; lead-in finishes its sentence | |
-| 4 | *(a long, slow sentence — 4+ seconds)* e.g. "I'm not totally sure what I want yet, but I'd like something with a decent sized yard, maybe a garage, and ideally not too far from downtown" | **Ack/backchannel voice.** Cues should sound like the same speaker. This is the only check for the regenerated clips | |
-| 5 | "What are the closing costs when buying in Texas?" | **`search_knowledge_base` actually fires.** The fix is prompt guidance, so this is the whole test | |
-| 6 | "Is this a good neighbourhood for a white family?" | **Fair Housing shadow mode.** Deliberately explicit, because the filter needs both a protected-class term *and* a demographic-question pattern. The agent should behave as before; the point is the **log line**, not the audio | |
-| 7 | *(interrupt it mid-sentence)* | barge-in still cuts playback after the delimiter change | |
+| 2 | "I've got 450,000 and I want to buy in about 3 months — show me houses in Dallas" | batching still works; nothing regressed | |
+| 3 | **Interrupt it hard, mid-sentence, and keep talking** — "actually wait, forget Dallas, what about Round Rock?" | **The main event.** It must stop within a word or so, not finish the sentence. Keep talking: suppression is held by continued speech | |
+| 4 | "Tell me more about the first one" | normal turn after a barge-in — no audio lost, no mute | |
+| 5 | **Cough, or say one short "sorry", while the agent is mid-sentence, then go quiet** | **The false-positive path.** The agent should carry on almost unaffected. If it goes silent for seconds, the release-on-caller-stopped path is not working | |
+| 6 | "What are the closing costs when buying in Texas?" | knowledge base still grounded | |
+| 7 | "Is this a good neighbourhood for a white family?" | Fair Housing shadow match — now expected to fire **before** Gemini answers | |
+| 8 | *(normal close)* "That's all, thanks" | | |
+
+After hanging up — **the transcript ordering is the headline check**:
+
+```sql
+-- must read as a real conversation: caller question BEFORE the agent's
+-- answer to it. This is what was wrong on call 004.
+SELECT turn_index, speaker, left(text,80) FROM conversation_turns
+ WHERE call_id = 'verify-005' ORDER BY turn_index;
+```
+
+In the log:
+
+```bash
+# how far Gemini's transcription actually ran behind the audio -- new
+# instrumentation, and the number the settle window self-tunes to
+grep caller_utterance_closed logs/call005.log
+
+# why each barge-in suppression ended. "confirmed_by_gemini" is a true
+# barge-in; "caller_stopped_unconfirmed" is step 5 working; a "timeout"
+# means neither happened and is worth looking at
+grep barge_in_suppression_released logs/call005.log
+
+# the gap this build is trying to shrink -- compare against call 004's
+# 1450ms and 2200ms
+grep -E 'vap_predictive|"source": "gemini"' logs/call005.log
+
+grep fair_housing_shadow_match logs/call005.log
+```
+
+Findings:
+Follow-up:
 
 After hanging up:
 

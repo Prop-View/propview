@@ -102,6 +102,15 @@ DEFAULT_ACK_DELAY_SECONDS = 1.2
 # How long to wait after the caller stops speaking before treating their
 # utterance as complete.
 #
+# Measured from the VAD's speech-offset, but **restarted by every caller
+# transcript chunk that arrives after it**, so the wait self-tunes to
+# however far behind Gemini's input transcription is running rather than
+# assuming a fixed lag. On the 2026-12-06 call a fixed 0.6s was far too
+# short: caller rows were flushed roughly a full exchange late, so the
+# stored transcript reads as though the agent answered before it was
+# asked, and the Fair Housing check -- which runs at that same moment --
+# fired after Gemini had already replied.
+#
 # The delimiter used to be Gemini's own `finished` transcript marker.
 # That marker never arrives on gemini-3.8-live -- proven on the
 # 2026-12-05 Tier 4 call, where a whole conversation still persisted as
@@ -118,6 +127,25 @@ DEFAULT_ACK_DELAY_SECONDS = 1.2
 # within the window, which is what makes a mid-sentence breath not a
 # turn boundary.
 DEFAULT_UTTERANCE_SETTLE_SECONDS = 0.6
+
+# After a *predictive* barge-in, how long to keep dropping Gemini's audio
+# while waiting for Gemini to notice the interruption itself.
+#
+# clear_queue() only discards frames already handed to LiveKit. Gemini
+# keeps streaming the same turn until its own server-side VAD catches up,
+# and those frames went straight back into the queue we had just emptied
+# -- measured at 1450ms and 2200ms of agent speech continuing past the
+# caller's interruption on the 2026-12-06 call, which is exactly the
+# "it says a few more words" a caller hears.
+#
+# This is a backstop, not the usual exit. Suppression normally ends the
+# moment Gemini confirms (its own Interrupted event), the turn completes,
+# or -- the false-positive case -- the caller stops talking without
+# Gemini ever agreeing, which releases it within a few hundred ms. A
+# genuine barge-in means the caller keeps talking, so suppression lasts;
+# a cough or a stray noise releases almost immediately. That asymmetry is
+# what keeps a wrong prediction from muting a legitimate turn.
+DEFAULT_BARGE_IN_SUPPRESS_TIMEOUT_SECONDS = 3.0
 
 # Backchannel: the short "mm-hmm" a human listener makes *while* the
 # other person is still talking. Without it the agent is perfectly,
@@ -202,6 +230,7 @@ class CallOrchestrator:
         greet_on_connect: bool = True,
         backchannel_delay_seconds: float | None = DEFAULT_BACKCHANNEL_DELAY_SECONDS,
         utterance_settle_seconds: float = DEFAULT_UTTERANCE_SETTLE_SECONDS,
+        barge_in_suppress_timeout_seconds: float = DEFAULT_BARGE_IN_SUPPRESS_TIMEOUT_SECONDS,
         fair_housing_enforce: bool = False,
     ):
         self._room = room
@@ -288,6 +317,18 @@ class CallOrchestrator:
         self._pending_tool_responses: list[ToolResponse] = []
         self._utterance_settle_seconds = utterance_settle_seconds
         self._utterance_settle_task: asyncio.Task | None = None
+        # Set while a predictive barge-in is waiting on Gemini to agree.
+        # Distinct from _suppress_gemini_audio, which Fair Housing owns:
+        # that one survives until the turn completes, this one is released
+        # the moment the prediction is settled either way.
+        self._barge_in_suppress_timeout_seconds = barge_in_suppress_timeout_seconds
+        self._barge_in_pending = False
+        self._barge_in_timeout_task: asyncio.Task | None = None
+        # False between the VAD's speech-offset and its next onset. While
+        # it is False, late-arriving transcript text still belongs to the
+        # utterance that just ended.
+        self._caller_speech_open = False
+        self._caller_speech_ended_at: float | None = None
         # Shadow mode by default: the deterministic Fair Housing filter
         # has never run against real caller audio, because the signal it
         # keyed off was never delivered. It logs its matches until a real
@@ -394,9 +435,8 @@ class CallOrchestrator:
                 if self._vad is not None:
                     for speech_event in self._vad.process(pcm16_bytes):
                         if speech_event.kind == "speech_started":
-                            self._handle_predictive_speech_start()
+                            self._on_caller_speech_started()
                             self._start_backchannel()
-                            self._cancel_utterance_settle()  # same utterance, still going
                         else:
                             self._stop_backchannel()
                             self._on_caller_speech_ended()
@@ -475,7 +515,11 @@ class CallOrchestrator:
     async def _run_forward_gemini_audio_to_room(self) -> None:
         async for event in self._gemini.receive_events():
             if isinstance(event, AudioChunk):
-                if self._suppress_gemini_audio:
+                if self._suppress_gemini_audio or self._barge_in_pending:
+                    # Dropped, not buffered: these frames belong to a turn
+                    # the caller has already talked over. Letting them
+                    # through is what refilled the queue clear_queue() had
+                    # just emptied.
                     continue
                 # Gemini is speaking for real now -- the ack was only ever
                 # a bridge across the silence before this moment.
@@ -495,6 +539,7 @@ class CallOrchestrator:
                 await self._publish_source.capture_frame(frame)
             elif isinstance(event, TurnComplete):
                 logger.debug("Gemini turn complete")
+                self._end_barge_in_suppression("turn_complete")
                 self._complete_utterance("agent")
                 self._suppress_gemini_audio = False
                 if self._fair_housing_response_task is None or self._fair_housing_response_task.done():
@@ -510,6 +555,7 @@ class CallOrchestrator:
                 logger.info("Gemini turn interrupted (barge-in) -- clearing playout queue")
                 self._telemetry.record_interrupted(source="gemini")
                 self._barge_in_count += 1
+                self._end_barge_in_suppression("confirmed_by_gemini")
                 self._agent_speaking = False
                 self._suppress_gemini_audio = False
                 self._cancel_fair_housing_response()
@@ -544,6 +590,7 @@ class CallOrchestrator:
         self._telemetry.record_interrupted(source="vap_predictive")
         self._barge_in_count += 1
         self._agent_speaking = False
+        self._begin_barge_in_suppression()
         self._cancel_fair_housing_response()
         self._publish_source.clear_queue()
         self._flush_transcript_buffer("agent", interrupted=True)
@@ -555,6 +602,44 @@ class CallOrchestrator:
             # `finally` clause still runs its own stop()/clear_queue() once
             # the tool call itself resolves, so this is safe to call twice.
             self._tasks.append(asyncio.create_task(self._active_filler.stop()))
+
+    def _begin_barge_in_suppression(self) -> None:
+        """Hold back Gemini's audio until the predicted interruption is
+        settled. See DEFAULT_BARGE_IN_SUPPRESS_TIMEOUT_SECONDS."""
+        self._barge_in_pending = True
+        if self._barge_in_timeout_task is not None:
+            self._barge_in_timeout_task.cancel()
+        # Deliberately NOT in self._tasks: that list is in-flight work
+        # aclose() awaits, and a 3-second timer would hold the teardown
+        # open for its full duration. Cancelled explicitly instead, both
+        # here and in aclose().
+        self._barge_in_timeout_task = asyncio.create_task(self._expire_barge_in_suppression())
+
+    async def _expire_barge_in_suppression(self) -> None:
+        try:
+            await asyncio.sleep(self._barge_in_suppress_timeout_seconds)
+        except asyncio.CancelledError:
+            return
+        # Gemini never agreed and the caller never stopped. Rather than
+        # mute the rest of the turn outright, let the audio through again
+        # -- the caller hears the turn resume mid-sentence, which is the
+        # behaviour before this existed, and strictly better than silence.
+        self._end_barge_in_suppression("timeout")
+
+    def _end_barge_in_suppression(self, reason: str) -> None:
+        """Idempotent -- several outcomes race for the same prediction."""
+        if self._barge_in_timeout_task is not None:
+            self._barge_in_timeout_task.cancel()
+            self._barge_in_timeout_task = None
+        if not self._barge_in_pending:
+            return
+        self._barge_in_pending = False
+        logger.info("Barge-in suppression released (%s)", reason)
+        log_event(
+            "barge_in_suppression_released",
+            self._room.name,
+            payload={"reason": reason},
+        )
 
     def _start_backchannel(self) -> None:
         """Arm a listening cue for a caller who has settled into a long
@@ -594,6 +679,20 @@ class CallOrchestrator:
         # buffer, and flush it as one labeled line once `finished` marks
         # that utterance complete.
         self._transcript_buffer[chunk.speaker] += chunk.text
+        if (
+            chunk.speaker == "caller"
+            and chunk.text
+            and not self._caller_speech_open
+            # Only once a speech-offset has actually closed an utterance.
+            # Without a VAD there is no offset, and the `finished` marker
+            # below stays the only delimiter -- same behaviour as before.
+            and self._caller_speech_ended_at is not None
+        ):
+            # Text for an utterance the VAD already closed. Gemini's input
+            # transcription runs behind its audio, so this is the normal
+            # path, not an edge case -- hold the close open until it stops
+            # arriving.
+            self._restart_utterance_settle()
         if chunk.finished:
             # Kept for the day Gemini starts sending this again, and for
             # any other session type that does. It is not relied on: see
@@ -603,14 +702,50 @@ class CallOrchestrator:
                 self._cancel_utterance_settle()
             self._complete_utterance(chunk.speaker)
 
+    def _on_caller_speech_started(self) -> None:
+        """The caller began speaking.
+
+        If the previous utterance was already closed by a speech-offset
+        and its text has since arrived, flush it now -- otherwise this
+        new speech appends to the same buffer and two turns merge into
+        one row.
+
+        The cost, stated plainly: a caller who pauses long enough
+        mid-sentence for the VAD to call it an offset now gets two rows
+        where they used to get one. That is a worse transcript than a
+        merge in isolation, but far better than the alternative this
+        replaces, where every caller row landed an exchange late and the
+        compliance check fired after Gemini had already answered.
+        """
+        if not self._caller_speech_open and self._transcript_buffer["caller"]:
+            self._complete_utterance("caller")
+        self._caller_speech_open = True
+        self._cancel_utterance_settle()
+        self._handle_predictive_speech_start()
+
     def _on_caller_speech_ended(self) -> None:
         """The local VAD says the caller stopped. Arm the acknowledgement
         now -- it needs no text -- but give the transcript a moment to
         catch up before closing the utterance."""
+        # The caller stopped and Gemini never agreed this was a barge-in,
+        # so the prediction was most likely a cough, a stray noise, or a
+        # backchannel of their own. Release immediately rather than
+        # holding the agent silent for the full timeout: a real barge-in
+        # keeps talking and so keeps its suppression.
+        self._end_barge_in_suppression("caller_stopped_unconfirmed")
+        self._caller_speech_open = False
+        self._caller_speech_ended_at = time.time()
         self._start_ack_filler()
+        self._restart_utterance_settle()
+
+    def _restart_utterance_settle(self) -> None:
+        """(Re)start the quiet window that closes the caller's utterance.
+
+        Restarted by each transcript chunk that arrives after the caller
+        has stopped, so the wait tracks the real transcription lag.
+        """
         self._cancel_utterance_settle()
         self._utterance_settle_task = asyncio.create_task(self._settle_caller_utterance())
-        self._tasks.append(self._utterance_settle_task)
 
     def _cancel_utterance_settle(self) -> None:
         task = self._utterance_settle_task
@@ -638,6 +773,18 @@ class CallOrchestrator:
         self._flush_transcript_buffer(speaker)
         if not completed_text or speaker != "caller":
             return
+        if self._caller_speech_ended_at is not None:
+            # How far Gemini's input transcription actually ran behind the
+            # caller's audio. The settle window self-tunes to this, but it
+            # is worth having the number on a real call rather than only
+            # inferring it from transcript ordering afterwards.
+            log_event(
+                "caller_utterance_closed",
+                self._room.name,
+                metrics={"transcription_lag_ms": round((time.time() - self._caller_speech_ended_at) * 1000, 1)},
+                payload={"chars": len(completed_text)},
+            )
+            self._caller_speech_ended_at = None
         redirect = check_fair_housing(completed_text)
         if redirect is None:
             return
@@ -1064,6 +1211,14 @@ class CallOrchestrator:
         # that one must be *awaited*, not cancelled -- cancelling a task
         # this soon after asyncio.create_task() would kill it before it's
         # had a chance to actually run.
+        # The two bare timers are not in self._tasks -- see
+        # _begin_barge_in_suppression. Stop them before the final flush so
+        # neither can fire against a half-torn-down orchestrator.
+        self._cancel_utterance_settle()
+        if self._barge_in_timeout_task is not None:
+            self._barge_in_timeout_task.cancel()
+            self._barge_in_timeout_task = None
+
         pre_flush_task_count = len(self._tasks)
         for speaker in list(self._transcript_buffer):
             self._flush_transcript_buffer(speaker)

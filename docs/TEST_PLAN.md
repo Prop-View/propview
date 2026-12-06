@@ -55,7 +55,7 @@ over. `DATABASE_URL` **must** use `propview_app`, never `postgres`:
 a superuser bypasses RLS unconditionally, so every tenant-isolation test
 passes *vacuously*.
 
-Current baseline: **161 passing** across orchestrator (118), tool-router (36)
+Current baseline: **171 passing** across orchestrator (128), tool-router (36)
 and prompts (7); the remaining suites are covered by CI.
 
 Known not covered, deliberately: `services/audio-pipeline` needs a compiled
@@ -256,20 +256,23 @@ question.
    (with a 0.6s settle window, since transcription lags the audio) and
    `TurnComplete` for the agent. Confirm on the next call that
    `conversation_turns` holds one row per utterance.
-2. **Fair Housing redirect on a real call.** Never observed live, and
-   item 1 explains why it *could not* have been: its trigger was never
-   delivered, so the deterministic filter has never executed once. Twice
-   now (2026-12-03, 2026-12-05) the redirect heard on a call was **the
-   model following the system prompt**, whose Fair Housing section
-   carries nearly the same wording — not the filter. Do not read that
-   response as evidence the filter works.
+2. **Fair Housing redirect on a real call.** The filter **fired for the
+   first time on 2026-12-06** (call 004): one `fair_housing_shadow_match`
+   on the right utterance, zero false positives across the call. Before
+   that it had never executed at all, and the compliant-sounding
+   redirects heard on 2026-12-03 and 2026-12-05 were **the model
+   following the system prompt**, whose Fair Housing section carries
+   nearly the same wording. Never read that response as evidence the
+   filter works.
 
-   It is now reachable, and deliberately runs in **shadow mode**:
-   `_complete_utterance` logs a `fair_housing_shadow_match` event instead
-   of suppressing audio. Read those off the next call's log, confirm the
-   match rate is sane, then set `FAIR_HOUSING_ENFORCE=true`. Enforcing
-   from an unverified state would let a false positive cut the agent off
-   and play a canned redirect at a caller who said nothing wrong.
+   **It stays in shadow mode** (`FAIR_HOUSING_ENFORCE` off) because of a
+   timing defect found on the same call: the check runs when the caller's
+   utterance is closed, and that was happening roughly a full exchange
+   late, so the redirect would have played over a later, unrelated
+   exchange rather than pre-empting the answer. The close is now
+   self-tuning to Gemini's transcription lag; confirm on call 005 that
+   the match lands *before* Gemini's reply before switching enforcement
+   on.
 3. **Agent self-repetition — cause found and fixed 2026-12-05.** The
    2026-12-05 call repeated a whole sentence about matching properties.
    `tool_invocations` showed `search_properties` run twice with identical

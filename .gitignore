@@ -34,3 +34,4 @@ infra/telephony/provisioning/.env.bak
 .worker.log
 .toolrouter.log
 services/gemini-client/voice_samples/
+logs
