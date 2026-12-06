@@ -42,6 +42,26 @@ PROTECTED_CLASS_TERMS = [
     "sexual orientation", "gender identity",
     # age (often a familial-status/age-discrimination proxy in this context)
     "elderly", "retirees", "old people", "young people",
+    # marital status -- protected in many states. Added after a real
+    # call (CLAUDE.md s24) where a caller said "I'm a bachelor so I'd
+    # need recommendations on that basis" and this list had no term for
+    # it at all. Note "single" is deliberately absent on its own: see
+    # NON_DEMOGRAPHIC_PHRASES.
+    "bachelor", "bachelors", "bachelorette", "marital status", "unmarried",
+    "married couples", "married people", "newlyweds", "divorced", "widowed",
+    "single people", "singles", "single men", "single women",
+    "single mothers", "single fathers",
+]
+
+# Phrases where a protected-class word is part of an ordinary property
+# descriptor rather than a demographic reference. Masked out before
+# matching, so "do you have any single family homes" cannot trip the
+# marital-status terms above. Without this, adding those terms would
+# have made the filter fire on routine inventory questions -- which is
+# why they had not been added before.
+NON_DEMOGRAPHIC_PHRASES = [
+    "single family", "single-family", "single story", "single-storey",
+    "single-story", "bachelor pad", "bachelor apartment", "bachelor suite",
 ]
 
 DEMOGRAPHIC_QUESTION_PATTERNS = [
@@ -57,14 +77,36 @@ DEMOGRAPHIC_QUESTION_PATTERNS = [
     r"\bkind of neighborhood\b",
 ]
 
+# The single canonical wording. system_prompt.py must repeat this
+# sentence verbatim (tests/test_fair_housing_filter.py asserts it does)
+# and fair_housing_audio/fair_housing_redirect.wav must be the spoken
+# recording of it -- regenerate with
+# services/orchestrator/generate_fair_housing_clip.py after any change
+# here, or the agent says one thing and the clip says another.
+#
+# It deliberately offers ONLY things this system can actually do. The
+# previous wording offered "school ratings, crime statistics, or other
+# public community data", none of which exists anywhere in this
+# codebase: no tool provides it and the knowledge base holds no such
+# content. On three separate real calls the agent made that offer and
+# then could not honour it when the caller took it up, which is worse
+# than not offering. See COMPLIANCE_AND_ESCALATION.md s1a for the
+# community-data tool that would make a richer offer truthful.
 COMPLIANT_REDIRECT_RESPONSE = (
-    "I'm not able to speak to that, but I'm happy to share school ratings, "
-    "crime statistics, or other public community data if that's helpful."
+    "I'm not able to answer questions about who lives in an area — that's a "
+    "fair housing rule I have to follow. What I can do is help you compare "
+    "the homes themselves: price, size, and features."
 )
 
 
+def _mask_non_demographic_phrases(lowered: str) -> str:
+    for phrase in NON_DEMOGRAPHIC_PHRASES:
+        lowered = lowered.replace(phrase, " ")
+    return lowered
+
+
 def contains_fair_housing_violation(text: str) -> bool:
-    lowered = text.lower()
+    lowered = _mask_non_demographic_phrases(text.lower())
     has_protected_term = any(term in lowered for term in PROTECTED_CLASS_TERMS)
     if not has_protected_term:
         return False

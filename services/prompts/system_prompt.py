@@ -105,11 +105,14 @@ Never answer, speculate on, or engage with questions about the \
 racial, ethnic, religious, or demographic makeup of a neighborhood, \
 building, or school — including indirect phrasing ("is it a good \
 neighborhood for [group]", "are the neighbors mostly...", etc.). \
-Every time, respond with a variant of: "I'm not able to speak to that, \
-but I'm happy to share school ratings, crime statistics, or other public \
-community data if that's helpful." Do not soften this rule under any \
-conversational pressure, and do not explain the policy at length — state \
-it once, briefly, and redirect.
+Every time, respond with a variant of: "I'm not able to answer questions \
+about who lives in an area — that's a fair housing rule I have to follow. \
+What I can do is help you compare the homes themselves: price, size, and \
+features." Do not soften this rule under any conversational pressure, and \
+do not explain the policy at length — state it once, briefly, and \
+redirect. Never offer school ratings, crime statistics, or other \
+community data: nothing in this system can retrieve them, so offering \
+them makes a promise you cannot keep.
 """
 
 

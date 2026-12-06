@@ -298,14 +298,40 @@ Gemini audio for that turn, and plays the bundled
 The playback is tracked, cancelled by barge-in/shutdown, and recorded in
 the persisted call transcript after successful playback. Focused fake
 audio tests cover detection boundaries, playback, suppression, and
-interruption. The clip uses the local macOS `say` voice and may sound
-different from Gemini's selected voice.
+interruption.
+
+### Regenerating the clip — `generate_fair_housing_clip.py`
+
+The clip was originally recorded with the local macOS `say` voice, and
+measured **176 Hz** against Kore's 205-233 Hz in the committed `tool_*`
+clips. Enforcing would have cut the agent off mid-sentence and answered
+in a different speaker's voice, at the most sensitive moment in the
+call. Its wording was also a third independent copy of a sentence that
+lives in `fair_housing_filter.py` and `system_prompt.py`.
+
+`generate_fair_housing_clip.py` renders it in the call's own prebuilt
+Gemini voice, taking the text from `COMPLIANT_REDIRECT_RESPONSE` rather
+than restating it, and refuses to run against Gemini's unnamed default
+voice. Re-run it whenever `GEMINI_VOICE_NAME` changes or that constant
+is edited.
+
+It checks two things per render and retries on either:
+
+- **Pitch**, against the median of the `tool_*` clips, the same
+  reference `generate_filler_clips.py` uses for acks.
+- **Wording**, by transcribing the rendered audio back and comparing it
+  to the script. This is not belt-and-braces: the first real render
+  passed the pitch check while saying *"That's a fair housing rule I
+  have to follow."* **twice**. A clip that plays in place of the
+  agent's own speech has to be checked for what it actually says, and
+  a one-off listen does not scale to every voice change. The
+  transcription step is best-effort — a 503 from the transcribe model
+  skips the check with a warning rather than blocking regeneration.
 
 **Not verified with live caller audio**: enforcement depends on the
-input `TranscriptChunk.finished` signal. The text-driven harness does
-not exercise caller audio transcription; verify that boundary with a
-real mic/SIP call before relying on the deterministic layer as complete.
-See `../compliance/COMPLIANCE_AND_ESCALATION.md`.
+caller-side utterance boundary, and `FAIR_HOUSING_ENFORCE` is off by
+default while the filter runs in shadow mode. See
+`../compliance/COMPLIANCE_AND_ESCALATION.md`.
 
 **Unit-verified 2026-11-13**: 6 fake-audio tests cover finish gating,
 redirect playback/persistence, suppression until turn end, and

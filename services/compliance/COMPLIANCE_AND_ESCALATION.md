@@ -44,20 +44,31 @@ requires both a protected-class term and a demographic-question pattern,
 so novel phrasings still depend on the LLM instruction layer. The plan's
 "100% of demographic/steering questions" target is not claimed.
 
-## 1a. The community-data promise, and how to keep it (open, 2026-12-03)
+## 1a. The community-data promise — closed by removing it (2026-12-06)
 
 Both the deterministic redirect (`fair_housing_filter.COMPLIANT_REDIRECT_RESPONSE`)
-and the system prompt's Fair Housing section offer the caller "school
-ratings, crime statistics, or other public community data".
+and the system prompt's Fair Housing section used to offer the caller
+"school ratings, crime statistics, or other public community data".
 
-**None of that exists in this system.** No tool returns it and
-`knowledge_base_chunks` holds no such content. Observed live on
-2026-12-03: a caller took the offer up, and the agent had to say it could
-not access those resources and fall back to an agent follow-up. **Failing
-a promise made one sentence earlier is worse than never making it**, so
-this is a real defect, not a missing nice-to-have. Either wire a data
-source or stop naming specific data in the redirect — the wording and the
-tooling have to move together.
+**None of that existed in this system.** No tool returned it and
+`knowledge_base_chunks` held no such content. Observed live on three
+separate calls (2026-12-03 and 2026-12-05): a caller took the offer up,
+and the agent had to admit it could not access those resources and fall
+back to an agent follow-up. **Failing a promise made one sentence
+earlier is worse than never making it.**
+
+**Resolved by taking the promise out**, since the wording and the
+tooling have to move together and the tooling does not exist yet. The
+redirect now offers only what this system can actually do — compare the
+homes themselves on price, size and features. The system prompt repeats
+the new sentence verbatim and additionally forbids offering community
+data at all, and `test_redirect_promises_nothing_this_system_cannot_deliver`
+fails if any of it comes back without the tool behind it.
+
+The options below remain the way to make a *richer* offer truthful. Doing
+any of them means re-widening the redirect and regenerating the clip
+(`services/orchestrator/generate_fair_housing_clip.py`) in the same
+change.
 
 ### The constraint that shapes every option
 

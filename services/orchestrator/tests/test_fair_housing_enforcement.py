@@ -12,6 +12,9 @@ sys.path.insert(0, str(Path(__file__).resolve().parent.parent.parent / "gemini-c
 from gemini_live_client import AudioChunk, Interrupted, TranscriptChunk, TurnComplete
 from orchestrator import CallOrchestrator
 
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent.parent / "compliance"))
+from fair_housing_filter import COMPLIANT_REDIRECT_RESPONSE  # noqa: E402
+
 
 class FakeRoom:
     name = "fair-housing-test-room"
@@ -103,7 +106,12 @@ async def test_redirect_plays_recorded_audio_and_is_persisted(orchestrator: Call
     assert first_frame.sample_rate == 24000
     assert first_frame.num_channels == 1
     assert first_frame.samples_per_channel == 480
-    assert any(line.startswith("Agent: I'm not able to speak to that") for line in orchestrator._transcript_lines)
+    # Against the constant, not a copy of its wording: the redirect text
+    # is owned by fair_housing_filter and changed once already (it used
+    # to promise community data this system cannot fetch).
+    assert any(
+        line == f"Agent: {COMPLIANT_REDIRECT_RESPONSE}" for line in orchestrator._transcript_lines
+    )
     assert orchestrator._fair_housing_response_task is None
     assert orchestrator._agent_speaking is False
 
