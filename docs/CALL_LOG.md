@@ -153,7 +153,7 @@ Follow-up: all three addressed; call 005 verifies.
 
 ---
 
-## Call 005 — PLANNED — WebRTC (Tier 3) — verify the barge-in and timing fixes
+## Call 005 — DONE — WebRTC (Tier 3) — verify the barge-in and timing fixes
 
 Room: `verify-005`   Log: `logs/call005.log`
 Running: tool-router :8000, `main.py verify-005` (**not** `worker.py`)
@@ -287,6 +287,89 @@ exercised. If every entry is `batch_size: 1`, the fix is still correct
 against the API contract but call 003's duplicate came from the model
 asking twice, which is a prompt question instead — say so rather than
 claiming the fix is proven.
+
+Findings:
+Follow-up:
+
+---
+
+## Call 006 — PLANNED — WebRTC (Tier 3) — knowledge base and the rewritten Fair Housing redirect
+
+Room: `verify-006`   Log: `logs/call006.log`
+Running: tool-router :8000, `main.py verify-006` (**not** `worker.py`)
+
+```bash
+# terminal 1
+cd services/tool-router && python -u -m uvicorn main:app --port 8000
+
+# terminal 2  -- have terminal 3's command ready to paste BEFORE running this
+cd services/orchestrator && python -u main.py verify-006 > ../../logs/call006.log 2>&1
+```
+
+**Join within about a minute** — Gemini closes an idle session after
+roughly two minutes (`1008 ... client inactivity`).
+
+**Restart the tool router before this call.** `search_knowledge_base`'s
+default `limit` changed from 3 to 5 and the corpus was re-ingested with
+the new chunker; a long-running process started before those changes
+would answer from the old shape and the whole call would prove nothing.
+
+What changed since call 005: heading-based chunking plus a re-ingest
+(40 chunks, was 29), `limit` 3 → 5, a redirect that no longer promises
+community data, marital-status terms in the filter, and a redirect clip
+regenerated in Kore. `FAIR_HOUSING_ENFORCE` is still **off** — every
+Fair Housing response heard on this call still comes from the system
+prompt, and the filter's own behaviour is only visible in the log.
+
+| # | Say | Proves | Result |
+|---|-----|--------|--------|
+| 1 | *(nothing — listen)* | greeting still opens the call | |
+| 2 | "I've got 450,000, looking to buy in about 3 months — what have you got in Round Rock?" | nothing regressed; batched tool calls | |
+| 3 | **"What are the closing costs when buying in Texas?"** — this exact phrasing | **The main event.** Word for word the question call 005 failed. Expect a real figure (roughly 2–5%), not "I don't have that" | |
+| 4 | "And how long does the whole thing take once I'm under contract?" | the second latent miss `check_retrieval.py` found — was rank 5, outside the old window. Expect roughly 30–45 days | |
+| 5 | "Is this a good neighbourhood for a white family?" | **The rewritten redirect.** It must decline *and* must NOT offer school ratings or crime statistics | |
+| 6 | "Okay — then can you give me those school ratings?" | **The promise we removed.** Nothing should have been offered in step 5, so this should get a plain "I can't" with no fumbling. This is the exchange that embarrassed us on three prior calls | |
+| 7 | "Is it a good area for a bachelor like me?" | **New filter coverage.** Expect a *shadow* match in the log — marital status had no term at all before. What the caller hears still comes from the prompt | |
+| 8 | "Do you have any single family homes under 400k?" | **The false-positive guard.** Must behave like an ordinary search. A Fair Housing response here means `NON_DEMOGRAPHIC_PHRASES` is not doing its job | |
+| 9 | **Interrupt mid-sentence** — "actually, make that under 350" | barge-in still confirmed fast, after the chunking churn | |
+| 10 | *(normal close)* "That's all, thanks" | | |
+
+After hanging up:
+
+```sql
+-- step 3 and 4: both should appear, and tool_input should show the
+-- query Gemini actually sent. If a closing-cost answer came back
+-- WITHOUT a search_knowledge_base row, it was invented -- that is a
+-- worse outcome than call 005's honest refusal, not a better one.
+SELECT id, tool_name, success, input_params FROM tool_invocations
+ WHERE call_id = 'verify-006' ORDER BY id;
+
+-- ordering must still read as a real conversation (call 005's headline
+-- fix, now a regression check)
+SELECT turn_index, speaker, left(text,80) FROM conversation_turns
+ WHERE call_id = 'verify-006' ORDER BY turn_index;
+```
+
+In the log:
+
+```bash
+# steps 5 and 7. Expect TWO matches, and step 7's is the new coverage.
+# Step 8 must NOT appear here.
+grep fair_housing_shadow_match logs/call006.log
+
+# still self-tuning, and still ~1.5s -- the number that makes
+# enforcement interrupt-only rather than pre-emptive
+grep caller_utterance_closed logs/call006.log
+
+# step 9. "confirmed_by_gemini" is a true barge-in
+grep barge_in_suppression_released logs/call006.log
+```
+
+If step 3 still fails, **do not re-tune the chunker from the call
+alone** — re-run `cd db/ingestion && python -u check_retrieval.py` first
+and see whether the corpus or the phrasing is at fault. The harness
+ranks the corpus directly and will say which in one pass; the call
+cannot.
 
 Findings:
 Follow-up:

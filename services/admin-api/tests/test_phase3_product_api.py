@@ -779,3 +779,41 @@ def test_broker_transfer_number_cannot_be_an_inbound_agent_number(api, monkeypat
             json={"phone_number": inbound_number},
             headers=platform_headers,
         )
+
+
+def test_uploaded_documents_are_chunked_like_the_seeded_corpus(tmp_path):
+    """A tenant's own upload must get the same structure-aware chunking
+    and the same "Title > Heading -- " prefix the seeded knowledge base
+    gets. This path reuses db/ingestion's helpers but called them
+    without a title at first, which would have left every uploaded
+    document on the old behaviour while the seed corpus had the fix --
+    invisible until a caller asked a question it could not answer."""
+    from knowledge_upload import chunks_for_upload
+
+    document = tmp_path / "document.md"
+    document.write_text(
+        "# Oklahoma buyer guide\n\n## What are closing costs?\n\n"
+        "Lender fees and title insurance, commonly two to five percent.\n",
+        encoding="utf-8",
+    )
+
+    chunks = chunks_for_upload(document, "oklahoma-buyer-guide.md")
+
+    assert len(chunks) == 1
+    # The H1 wins over the filename, and the section heading travels
+    # with the text that answers it.
+    assert chunks[0].startswith("Oklahoma buyer guide > What are closing costs? -- ")
+
+
+def test_uploaded_document_title_falls_back_to_the_real_filename(tmp_path):
+    """Not the temp file's name. `document.md` is what this path always
+    writes to disk, so a fallback taken from it would title every
+    tenant's untitled documents identically."""
+    from knowledge_upload import chunks_for_upload
+
+    document = tmp_path / "document.md"
+    document.write_text("No headings, just prose about the brokerage.\n", encoding="utf-8")
+
+    chunks = chunks_for_upload(document, "austin-brochure.md")
+
+    assert chunks[0].startswith("Austin brochure -- ")
