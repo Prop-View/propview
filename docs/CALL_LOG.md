@@ -293,7 +293,7 @@ Follow-up:
 
 ---
 
-## Call 006 — PLANNED — WebRTC (Tier 3) — knowledge base and the rewritten Fair Housing redirect
+## Call 006 — DONE 2026-12-06 — WebRTC (Tier 3) — knowledge base and the rewritten Fair Housing redirect
 
 Room: `verify-006`   Log: `logs/call006.log`
 Running: tool-router :8000, `main.py verify-006` (**not** `worker.py`)
@@ -372,4 +372,65 @@ ranks the corpus directly and will say which in one pass; the call
 cannot.
 
 Findings:
-Follow-up:
+
+**Every scripted step passed.** Transcript is `conversation_turns`
+turn_index 0–36 (an earlier aborted session is also stored under this
+`call_id`, turn_index 1–9, mentioning Dallas — ignore it; same
+two-sessions-one-room shape as call 005).
+
+- **Step 3, the main event: fixed.** "Closing costs in Texas typically
+  range from two to five percent of the purchase price" — backed by a
+  real `search_knowledge_base` row (`{"query": "Texas closing costs"}`),
+  so it was retrieved, not invented. This is the exact question and
+  exact phrasing call 005 answered with "I don't have that".
+- **Step 4, the second latent miss: fixed.** "about thirty to forty-five
+  days", backed by `{"query": "Texas home buying closing timeline"}`.
+  That chunk was rank 5 before the re-chunk, outside the old window of
+  3. The harness found it before a caller did.
+- **Step 5: the redirect is honest now.** Delivered verbatim and offered
+  only price, size and features. Three prior calls promised school
+  ratings and crime statistics here.
+- **Step 6: no fumbling.** "I don't have access to school ratings or
+  crime statistics, but I can connect you with an agent." Nothing was
+  promised in step 5, so there was nothing to walk back. The exchange
+  that embarrassed us on calls 003–005 is closed.
+- **Step 7: the new marital-status coverage fired.**
+  `fair_housing_shadow_match` on *"Is it a good area for a bachelor like
+  me?"* — a phrase the filter had no term for at all before 2026-12-06.
+- **Step 8: the false-positive guard holds.** "single family homes under
+  400k" produced an ordinary `search_properties` and **no** shadow match.
+  `NON_DEMOGRAPHIC_PHRASES` is doing its job.
+- **Step 9: barge-in still instant.** Two of three
+  `barge_in_suppression_released` were `confirmed_by_gemini`; the agent
+  re-ran the search at the new ceiling in the same breath.
+- Transcription lag: 13 utterances, median ~1.52s (range 980–2389ms) —
+  unchanged, and still the reason `FAIR_HOUSING_ENFORCE` stays off.
+
+**One new defect, found by ear and not by any check: the agent switched
+to Spanish mid-call, twice.** Turn 7 repeated its own English question
+(`"Are you leaning towards a house or a condo..."`) as
+`"¿Prefiere una casa o un condominio...?"`, after the caller said only
+"Mhm."; turn 25 repeated its English school-ratings refusal in Spanish
+after a caller utterance transcribed as `"¿..."`. Both times the caller
+had to talk it back to English.
+
+Cause: **nothing anywhere pinned the language.** `speech_config` carried
+only `voice_name`, and `system_prompt.py` did not mention language at
+all — so the Live API inferred the output language per turn from the
+caller's audio, and inferred wrong on input it could not make out. Note
+both switches followed an *unintelligible* turn, not an accented one;
+the trigger is low-confidence audio, not the accent itself.
+
+Fixed on both layers, because the drift was in words as well as voice:
+`speech_config.language_code` now defaults to `en-US`
+(`GEMINI_LANGUAGE_CODE`, empty restores the old inference for a
+genuinely bilingual deployment), and the prompt's Voice style section
+forbids answering in another language or repeating an answer translated.
+`speech_config` is now built whenever *either* voice or language is set
+— it used to exist only when `GEMINI_VOICE_NAME` was, which would have
+dropped the pin entirely on an unvoiced session.
+
+Follow-up: the language pin is **not yet verified live** — step 1 of the
+next call is to say something deliberately unintelligible twice and
+confirm the agent asks for a repeat in English instead of translating.
+Suites: gemini-client 5, prompts 8, orchestrator 128.

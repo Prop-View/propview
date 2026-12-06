@@ -28,6 +28,10 @@ from google.genai import types
 INPUT_SAMPLE_RATE_HZ = 16000
 OUTPUT_SAMPLE_RATE_HZ = 24000
 DEFAULT_MODEL = "gemini-3.8-live"
+
+# BCP-47. Pins the Live API's output language so it cannot drift
+# mid-call -- see the note in __init__.
+DEFAULT_LANGUAGE_CODE = "en-US"
 logger = logging.getLogger(__name__)
 
 # All 30 prebuilt voices Gemini Live/TTS currently share, with Google's own
@@ -142,6 +146,7 @@ class GeminiLiveSession:
         system_instruction: str | None = None,
         tools: list[types.Tool] | None = None,
         voice_name: str | None = None,
+        language_code: str | None = None,
         start_sensitivity_high: bool = True,
     ):
         self._client = genai.Client(api_key=api_key or os.environ["GEMINI_API_KEY"])
@@ -155,12 +160,34 @@ class GeminiLiveSession:
         # connect-time error rather than guessed at here, in case Google
         # adds voices this list hasn't caught up to yet.
         resolved_voice_name = voice_name or os.environ.get("GEMINI_VOICE_NAME")
+
+        # Left unset, the Live API infers the output language from the
+        # caller's audio on every turn. On the 2026-12-06 call 006 it
+        # switched to Spanish twice, mid-conversation, in response to
+        # input it could not make out -- once after a non-committal
+        # "Mhm." and once after a caller utterance it transcribed as
+        # Spanish that was not Spanish. Both times it repeated its own
+        # previous English answer in Spanish and the caller had to talk
+        # it back. Pinning the language removes the inference.
+        #
+        # This is deliberately a single value, not per-tenant: a
+        # bilingual deployment would want the inference back, and that
+        # is a different feature from "do not randomly change language
+        # mid-call". GEMINI_LANGUAGE_CODE="" restores the old behaviour.
+        resolved_language_code = language_code
+        if resolved_language_code is None:
+            resolved_language_code = os.environ.get("GEMINI_LANGUAGE_CODE", DEFAULT_LANGUAGE_CODE)
+
         speech_config = None
-        if resolved_voice_name:
-            speech_config = types.SpeechConfig(
-                voice_config=types.VoiceConfig(
+        if resolved_voice_name or resolved_language_code:
+            voice_config = None
+            if resolved_voice_name:
+                voice_config = types.VoiceConfig(
                     prebuilt_voice_config=types.PrebuiltVoiceConfig(voice_name=resolved_voice_name)
                 )
+            speech_config = types.SpeechConfig(
+                voice_config=voice_config,
+                language_code=resolved_language_code or None,
             )
 
         # Gemini runs its own server-side VAD to decide when the caller

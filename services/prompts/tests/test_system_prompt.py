@@ -44,3 +44,11 @@ def test_prompt_requires_ai_disclosure():
     prompt = build_system_prompt()
     assert "AI assistant" in prompt
     assert "first turn" in prompt
+
+
+def test_prompt_pins_the_reply_language():
+    """Belt and braces with speech_config.language_code: the Live API
+    picked Spanish twice on call 006 after audio it could not make out,
+    and answered in words as well as voice."""
+    prompt = build_system_prompt()
+    assert "Always speak English" in prompt
