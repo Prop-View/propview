@@ -1,4 +1,4 @@
-import { ArrowLeft, Bot, Clock, Phone, User, Wrench } from 'lucide-react'
+import { ArrowLeft, Bot, Clock, Phone, ShieldAlert, User, Wrench } from 'lucide-react'
 import { Link, useParams } from 'react-router-dom'
 import { api } from '../api'
 import Badge from '../components/Badge'
@@ -25,7 +25,8 @@ export default function CallDetail() {
   if (error) return <ErrorState message={error} onRetry={refetch} />
   if (!data) return null
 
-  const { interaction, turns, tool_invocations, analytics } = data
+  // compliance_events only exists on a call recorded after migration 016.
+  const { interaction, turns, tool_invocations, analytics, compliance_events = [] } = data
 
   return (
     <div className="space-y-5 max-w-[900px]">
@@ -96,6 +97,32 @@ export default function CallDetail() {
                 {t.latency_ms != null && (
                   <span className="text-[11px] text-text-muted">{Math.round(t.latency_ms)}ms</span>
                 )}
+              </div>
+            ))}
+          </div>
+        </div>
+      )}
+
+      {compliance_events.length > 0 && (
+        <div className="bg-bg-card rounded-xl border border-hot/30 p-5">
+          <h2 className="text-[14px] font-semibold mb-1 flex items-center gap-2">
+            <ShieldAlert size={15} className="text-hot" /> Fair Housing ({compliance_events.length})
+          </h2>
+          <p className="text-[12px] text-text-muted mb-3">
+            Questions the compliance filter flagged. Text is PII-masked.
+          </p>
+          <div className="space-y-2">
+            {compliance_events.map((e) => (
+              <div key={e.id} className="py-2 border-b border-border-light last:border-0">
+                <div className="flex items-center gap-2 mb-1">
+                  <span className="text-[11px] text-text-muted capitalize">{e.speaker}</span>
+                  {/* Shadow mode is the normal state today: the match was
+                      recorded, but the caller heard the agent's own reply. */}
+                  <span className="text-[11px] text-text-muted">
+                    {e.enforced ? 'Redirect played' : 'Recorded only'}
+                  </span>
+                </div>
+                <div className="text-[13px]">{e.matched_text}</div>
               </div>
             ))}
           </div>

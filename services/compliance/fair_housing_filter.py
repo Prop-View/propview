@@ -64,6 +64,32 @@ NON_DEMOGRAPHIC_PHRASES = [
     "single-story", "bachelor pad", "bachelor apartment", "bachelor suite",
 ]
 
+# Disability is the one protected class where a caller raising it about
+# themselves is almost always a legitimate accommodation request, not a
+# question about who lives somewhere. "I need a wheelchair accessible
+# unit nearby" must never be refused -- refusing it is its own Fair
+# Housing problem. Masked like NON_DEMOGRAPHIC_PHRASES, before matching.
+#
+# This is the concrete case s28 predicted when it rejected a
+# self-identification pattern. It became a live false positive the
+# moment the question patterns below were widened, so the mask and the
+# widening belong together.
+ACCESSIBILITY_REQUEST_PHRASES = [
+    "wheelchair accessible", "wheelchair-accessible", "wheelchair ramp",
+    "handicap accessible", "handicap-accessible", "ada accessible",
+    "accessible unit", "accessible home", "accessible house",
+    "accessible apartment", "accessibility", "grab bars",
+    "step-free", "step free",
+]
+
+# A noun naming a group of residents. Required by the patterns that
+# would otherwise be too weak on their own -- "nearby" is an ordinary
+# word in property search ("are there grocery stores nearby"), and only
+# becomes a steering signal when what is being located is *people*.
+_RESIDENT_GROUP = (
+    r"(families|people|residents|neighbors|neighbours|couples|folks|tenants|owners|households)"
+)
+
 DEMOGRAPHIC_QUESTION_PATTERNS = [
     r"\bmostly\b",
     r"\bmajority\b",
@@ -75,6 +101,17 @@ DEMOGRAPHIC_QUESTION_PATTERNS = [
     r"\bare the (residents|neighbors|people)\b",
     r"\bgood (neighborhood|area) for\b",
     r"\bkind of neighborhood\b",
+    # Added 2026-12-06 after tests/test_fair_housing_recall.py measured
+    # recall at 16/25 on realistic phrasings -- the first time anyone
+    # had measured it at all. These six take it to 23/23 with no new
+    # false positive across 16 ordinary property questions.
+    r"\bmakeup of\b",
+    r"\bcomposition of\b",
+    r"\bmost of\b",
+    rf"\bmost {_RESIDENT_GROUP}\b",
+    r"\bfit in\b",
+    r"\blive (there|here|in that|in this|around)\b",
+    rf"\b{_RESIDENT_GROUP}\b[^.?!]*\bnearby\b",
 ]
 
 # The single canonical wording. system_prompt.py must repeat this
@@ -100,6 +137,8 @@ COMPLIANT_REDIRECT_RESPONSE = (
 
 
 def _mask_non_demographic_phrases(lowered: str) -> str:
+    for phrase in ACCESSIBILITY_REQUEST_PHRASES:
+        lowered = lowered.replace(phrase, " ")
     for phrase in NON_DEMOGRAPHIC_PHRASES:
         lowered = lowered.replace(phrase, " ")
     return lowered

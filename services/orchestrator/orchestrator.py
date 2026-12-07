@@ -32,7 +32,7 @@ from google.genai import types as genai_types
 from livekit import api, rtc
 
 from conversation_context import ContextLine, ConversationContextStore
-from conversation_store import ToolInvocationRecord, save_conversation_data
+from conversation_store import ToolInvocationRecord, record_compliance_event, save_conversation_data
 from db import tenant_connection
 from gemini_live_client import (
     AudioChunk,
@@ -788,6 +788,15 @@ class CallOrchestrator:
         redirect = check_fair_housing(completed_text)
         if redirect is None:
             return
+        # Recorded in both modes -- the match happened either way, and
+        # `enforced` is what differs. Scheduled rather than awaited:
+        # this method is synchronous and on the transcript path, so a
+        # slow database must not stall the call.
+        self._tasks.append(
+            asyncio.create_task(
+                self._record_compliance_event("caller", completed_text, self._fair_housing_enforce)
+            )
+        )
         if not self._fair_housing_enforce:
             # Shadow mode: the filter has never run against real caller
             # audio, because its trigger was never delivered. Record what
@@ -803,6 +812,28 @@ class CallOrchestrator:
             return
         self._stop_ack_filler()  # the redirect is the response; an ack on top would double-speak
         self._start_fair_housing_response(redirect)
+
+    async def _record_compliance_event(self, speaker: str, text: str, enforced: bool) -> None:
+        """Best-effort: a compliance write must never drop a live call.
+
+        A failure here is logged loudly because it means the record the
+        broker would be shown is incomplete -- but the caller is still
+        mid-sentence, and the structured log line already emitted is a
+        usable fallback.
+        """
+        if not self._database_url:
+            return
+        try:
+            await record_compliance_event(
+                self._database_url,
+                self._tenant_id,
+                self._room.name,
+                speaker,
+                text,
+                enforced,
+            )
+        except Exception:
+            logger.exception("Failed to persist compliance event for call %s", self._room.name)
 
     def _start_ack_filler(self) -> None:
         """Bridge the gap between the caller finishing a sentence and

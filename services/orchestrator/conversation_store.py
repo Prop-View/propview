@@ -26,6 +26,43 @@ sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "compliance"))
 from pii_masking import mask_pii
 
 
+async def record_compliance_event(
+    database_url: str,
+    tenant_id: str,
+    call_id: str,
+    speaker: str,
+    matched_text: str,
+    enforced: bool,
+    event_type: str = "fair_housing",
+) -> None:
+    """Persist one compliance-filter match (016_compliance_events.sql).
+
+    Written immediately rather than batched at call end, unlike
+    everything else in this module: a compliance record whose only copy
+    is in process memory is lost by exactly the kinds of call -- a hard
+    close, a crash -- that are most worth having a record of.
+
+    `matched_text` is masked here, at the single point of write, rather
+    than relied on to arrive masked. The caller's utterance is raw
+    transcript, and a compliance record that leaks a name or a phone
+    number creates a second problem while documenting the first.
+    """
+    async with tenant_connection(tenant_id, database_url) as conn:
+        await conn.execute(
+            """
+            INSERT INTO compliance_events
+                (tenant_id, call_id, event_type, speaker, matched_text, enforced)
+            VALUES ($1, $2, $3, $4, $5, $6)
+            """,
+            tenant_id,
+            call_id,
+            event_type,
+            speaker,
+            mask_pii(matched_text),
+            enforced,
+        )
+
+
 @dataclass
 class ToolInvocationRecord:
     tool_name: str

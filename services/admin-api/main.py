@@ -679,6 +679,8 @@ async def upload_knowledge_document(
     return {"filename": file.filename, "chunks_created": chunks}
 
 
+
+
 @app.put(
     "/admin/tenants/{tenant_id}/branding",
     dependencies=[Depends(require_owner_or_machine), Depends(rate_limited())],
@@ -1089,11 +1091,20 @@ async def get_call_detail(tenant_id: str, call_id: str):
         analytics = await conn.fetchrow(
             "SELECT * FROM call_analytics WHERE call_id = $1", call_id,
         )
+        # Fair Housing matches for this call (016). Returned even when
+        # empty: "no compliance events on this call" is itself the thing
+        # a broker wants to be able to see, and an absent key reads as
+        # "not checked" rather than "nothing found".
+        compliance = await conn.fetch(
+            "SELECT * FROM compliance_events WHERE call_id = $1 ORDER BY id",
+            call_id,
+        )
     return {
         "interaction": _row_to_dict(interaction),
         "turns": [_row_to_dict(t) for t in turns],
         "tool_invocations": [_row_to_dict(t) for t in tools],
         "analytics": _row_to_dict(analytics) if analytics else None,
+        "compliance_events": [_row_to_dict(e) for e in compliance],
     }
 
 

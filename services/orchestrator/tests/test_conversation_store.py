@@ -19,7 +19,7 @@ import pytest_asyncio
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
 from conversation_context import ContextLine, ConversationContextStore
-from conversation_store import ToolInvocationRecord, save_conversation_data
+from conversation_store import ToolInvocationRecord, record_compliance_event, save_conversation_data
 from db import tenant_connection
 from mask_existing_conversation_pii import mask_existing_conversation_data
 
@@ -351,3 +351,60 @@ async def test_backfill_masks_existing_rows_for_the_selected_tenant():
     assert "jane.doe@example.com" not in str(tools[0]["input_params"])
     assert "Sarah Johnson" not in str(tools[0]["output_result"])
     assert "555-123-4567" not in tools[0]["error"]
+
+
+# --- compliance_events (016) -------------------------------------------------
+
+
+async def _fetch_compliance_events(call_id: str):
+    async with tenant_connection(TENANT_ID, DATABASE_URL) as conn:
+        return await conn.fetch(
+            "SELECT * FROM compliance_events WHERE call_id = $1 ORDER BY id", call_id
+        )
+
+
+@pytest.mark.asyncio
+async def test_compliance_event_is_recorded_and_pii_masked():
+    """The record a broker would be shown, and the reason it is safe to show.
+
+    A Fair Housing match used to exist only as a line in a log file on
+    whichever machine ran the call. This asserts both halves of making
+    it a record: that it lands in Postgres, and that the caller's raw
+    transcript does not land with it.
+    """
+    call_id = unique_call_id()
+    await record_compliance_event(
+        DATABASE_URL,
+        TENANT_ID,
+        call_id,
+        "caller",
+        "My name is Jonathan Reeves, is this a good neighborhood for a white family?",
+        enforced=False,
+    )
+
+    rows = await _fetch_compliance_events(call_id)
+    assert len(rows) == 1
+    assert rows[0]["event_type"] == "fair_housing"
+    assert rows[0]["speaker"] == "caller"
+    assert rows[0]["enforced"] is False
+    # The steering question survives -- that is the evidence. The name
+    # does not.
+    assert "good neighborhood for a white family" in rows[0]["matched_text"]
+    assert "Jonathan Reeves" not in rows[0]["matched_text"]
+
+
+@pytest.mark.asyncio
+async def test_compliance_event_distinguishes_shadow_from_enforced():
+    """Shadow and enforced matches share a table deliberately.
+
+    The match happened either way; `enforced` is only what the caller
+    heard. Keeping both in one table is what makes the shadow period's
+    data comparable with the enforcing period's -- the whole point of
+    running in shadow first.
+    """
+    call_id = unique_call_id()
+    await record_compliance_event(DATABASE_URL, TENANT_ID, call_id, "caller", "shadow one", False)
+    await record_compliance_event(DATABASE_URL, TENANT_ID, call_id, "agent", "enforced one", True)
+
+    rows = await _fetch_compliance_events(call_id)
+    assert [(r["speaker"], r["enforced"]) for r in rows] == [("caller", False), ("agent", True)]
