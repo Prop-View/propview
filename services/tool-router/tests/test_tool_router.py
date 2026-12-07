@@ -44,6 +44,12 @@ async def _seed() -> None:
         """,
         TEST_TENANT,
     )
+    await conn.execute("DELETE FROM localities WHERE tenant_id = $1", TEST_TENANT)
+    await conn.execute(
+        "INSERT INTO localities (tenant_id, city, state, notes) VALUES ($1, 'Austin', 'TX', $2)",
+        TEST_TENANT,
+        "Austin's the state capital and sits right on the Colorado River.",
+    )
     await conn.close()
 
 
@@ -53,6 +59,7 @@ async def _cleanup() -> None:
     await conn.execute("DELETE FROM leads WHERE tenant_id = $1", TEST_TENANT)
     await conn.execute("DELETE FROM contacts WHERE tenant_id = $1", TEST_TENANT)
     await conn.execute("DELETE FROM properties WHERE tenant_id = $1", TEST_TENANT)
+    await conn.execute("DELETE FROM localities WHERE tenant_id = $1", TEST_TENANT)
     await conn.close()
 
 
@@ -389,3 +396,39 @@ def test_search_knowledge_base_semantic_match(client):
     result = resp.json()["result"]
     assert len(result) > 0
     assert "HOA fee" in result[0]["content"]
+
+
+def test_search_properties_carries_the_locality_note(client):
+    """Inline, so sounding local costs no extra round trip.
+
+    The note is the only source the agent is allowed to state a fact
+    about a place from -- the prompt forbids using its own knowledge --
+    so if this stops arriving the agent goes quiet about the area rather
+    than making something up.
+    """
+    resp = call_tool(client, "search_properties", {"city": "Austin"})
+    assert "Colorado River" in resp.json()["result"]["locality_note"]
+
+
+def test_locality_note_matches_city_case_insensitively(client):
+    """search_properties filters with `city ILIKE`, so a model that sends
+    "austin" gets listings; it must get the note too, or the colour
+    appears and disappears depending on how the model happened to
+    capitalise."""
+    resp = call_tool(client, "search_properties", {"city": "austin"})
+    assert "Colorado River" in resp.json()["result"]["locality_note"]
+
+
+def test_no_locality_note_for_a_city_without_one(client):
+    """Absent, not empty: an agency that has not written a note for a
+    city must leave the agent with nothing to say about it rather than
+    something blank to read out."""
+    resp = call_tool(client, "search_properties", {"city": "Lubbock"})
+    assert "locality_note" not in resp.json()["result"]
+
+
+def test_no_locality_note_when_no_city_was_asked_for(client):
+    """Results span several cities, so there is no one place to be
+    colourful about."""
+    resp = call_tool(client, "search_properties", {"max_price": 600000})
+    assert "locality_note" not in resp.json()["result"]

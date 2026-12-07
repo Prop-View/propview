@@ -72,6 +72,29 @@ async def _available_inventory(connection: asyncpg.Connection, tenant_id: str) -
     }
 
 
+async def _locality_note(connection: asyncpg.Connection, tenant_id: str, city: str) -> str | None:
+    """One factual line about the city, for the agent to sound local with.
+
+    Returned inline here rather than behind a tool of its own because
+    the agent is already waiting on this query -- a second round trip
+    purely for small talk is not where to spend latency we are already
+    over budget on (CLAUDE.md s8).
+
+    Matched case-insensitively to agree with the `city ILIKE` filter
+    above: a model that sends "round rock" must get the same note as one
+    that sends "Round Rock".
+    """
+    return await connection.fetchval(
+        """
+        SELECT notes FROM localities
+        WHERE tenant_id = $1 AND lower(city) = lower($2)
+        LIMIT 1
+        """,
+        tenant_id,
+        city,
+    )
+
+
 async def search_properties(connection: asyncpg.Connection, args: SearchPropertiesArgs, tenant_id: str = "default") -> dict:
     conditions = ["tenant_id = $1", "status = $2"]
     params: list = [tenant_id, args.status]
@@ -110,4 +133,11 @@ async def search_properties(connection: asyncpg.Connection, args: SearchProperti
     if not results:
         # Give the model something to redirect with instead of apologising.
         payload["available_inventory"] = await _available_inventory(connection, tenant_id)
+
+    # Only when the caller named a city. Without one the results span
+    # several, and there is no single place to be colourful about.
+    if args.city:
+        note = await _locality_note(connection, tenant_id, args.city)
+        if note:
+            payload["locality_note"] = note
     return payload

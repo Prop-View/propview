@@ -49,6 +49,7 @@ from calendar_oauth import router as calendar_oauth_router  # noqa: E402
 from crypto import decrypt, encrypt  # noqa: E402
 from db import close_pool, get_pool, tenant_connection  # noqa: E402
 from knowledge_upload import ingest_document  # noqa: E402
+from locality_notes import validate_locality_note  # noqa: E402
 from rate_limit import (  # noqa: E402
     DASHBOARD_LIMIT,
     DEFAULT_LIMIT,
@@ -679,6 +680,96 @@ async def upload_knowledge_document(
     return {"filename": file.filename, "chunks_created": chunks}
 
 
+# --- Localities: the agent's local colour (017) ------------------------------
+#
+# Writable by the agency, unlike the seeded knowledge corpus, because
+# this is the one place the agent speaks *unsourced-sounding* sentences
+# about a place -- "Dell's headquarters is there". An agency opening in
+# a new market must be able to add a note without a deploy, or the
+# agent simply says nothing local there, forever.
+#
+# The steering-language guard is imported from db/ingestion rather than
+# restated here, the same reuse s29 protects for chunking: a guard that
+# exists in the seed script and not on the endpoint the agency actually
+# uses is a guard that does not exist.
+
+
+class LocalityIn(BaseModel):
+    state: str | None = None
+    notes: str
+
+
+@app.get(
+    "/admin/tenants/{tenant_id}/localities",
+    dependencies=[Depends(require_tenant_auth), Depends(rate_limited(DASHBOARD_LIMIT, budget="dashboard"))],
+)
+async def list_localities(tenant_id: str):
+    async with tenant_connection(tenant_id) as conn:
+        rows = await conn.fetch(
+            "SELECT * FROM localities WHERE tenant_id = $1 ORDER BY city", tenant_id
+        )
+    return {"items": [_row_to_dict(r) for r in rows]}
+
+
+@app.put(
+    "/admin/tenants/{tenant_id}/localities/{city}",
+    dependencies=[Depends(require_owner_or_machine), Depends(rate_limited())],
+)
+async def upsert_locality(
+    tenant_id: str,
+    city: str,
+    body: LocalityIn,
+    principal: AuthPrincipal = Depends(require_tenant_auth),
+):
+    try:
+        validate_locality_note(city, body.notes)
+    except Exception as exc:
+        # 422 with the offending terms named. A bare "invalid" would
+        # leave the agency guessing at which word it was, and the
+        # reason this is refused at all is not obvious from outside.
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
+
+    async with tenant_connection(tenant_id) as conn:
+        await conn.execute(
+            """
+            INSERT INTO localities (tenant_id, city, state, notes)
+            VALUES ($1, $2, $3, $4)
+            ON CONFLICT (tenant_id, lower(city), coalesce(state, ''))
+            DO UPDATE SET notes = EXCLUDED.notes, updated_at = now()
+            """,
+            tenant_id,
+            city,
+            body.state,
+            body.notes,
+        )
+        await write_audit(
+            conn, tenant_id, "locality.updated", principal.user_id,
+            "locality", city, {"state": body.state},
+        )
+    return {"city": city, "state": body.state, "notes": body.notes}
+
+
+@app.delete(
+    "/admin/tenants/{tenant_id}/localities/{city}",
+    dependencies=[Depends(require_owner_or_machine), Depends(rate_limited())],
+)
+async def delete_locality(
+    tenant_id: str,
+    city: str,
+    principal: AuthPrincipal = Depends(require_tenant_auth),
+):
+    async with tenant_connection(tenant_id) as conn:
+        deleted = await conn.execute(
+            "DELETE FROM localities WHERE tenant_id = $1 AND lower(city) = lower($2)",
+            tenant_id,
+            city,
+        )
+        if deleted.endswith(" 0"):
+            raise HTTPException(status_code=404, detail="Locality not found")
+        await write_audit(
+            conn, tenant_id, "locality.deleted", principal.user_id, "locality", city, {},
+        )
+    return {"deleted": city}
 
 
 @app.put(
