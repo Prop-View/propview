@@ -86,7 +86,7 @@ CARTESIA_VOICE_ID = os.environ.get("CARTESIA_VOICE_ID")
 FALLBACK_LATENCY_THRESHOLD_MS = float(os.environ.get("FALLBACK_LATENCY_THRESHOLD_MS", "1200"))
 
 
-def _build_fallback_session_factory(agency_name: str, greeting: str):
+def _build_fallback_session_factory(agency_name: str, greeting: str, time_zone: str):
     """None if the fallback isn't fully configured. Deliberately imports
     CascadedFallbackSession lazily, inside here -- so a deployment that
     never sets these env vars doesn't need deepgram-sdk/openai/cartesia
@@ -108,7 +108,7 @@ def _build_fallback_session_factory(agency_name: str, greeting: str):
             openai_api_key=OPENAI_API_KEY,
             cartesia_api_key=CARTESIA_API_KEY,
             cartesia_voice_id=CARTESIA_VOICE_ID,
-            system_prompt=build_system_prompt(agency_name, greeting=greeting),
+            system_prompt=build_system_prompt(agency_name, greeting=greeting, time_zone=time_zone),
         )
         await session.__aenter__()
         return session
@@ -190,11 +190,19 @@ async def _run_orchestrator_on_room(room: rtc.Room, tenant_id: str) -> None:
         if tenant_settings.broker_transfer_number
         else None
     )
-    fallback_session_factory = _build_fallback_session_factory(agency_name, tenant_settings.greeting)
+    fallback_session_factory = _build_fallback_session_factory(
+        agency_name, tenant_settings.greeting, tenant_settings.time_zone
+    )
     health_monitor = HealthMonitor(latency_threshold_ms=FALLBACK_LATENCY_THRESHOLD_MS) if fallback_session_factory else None
 
     async with _create_gemini_session(
-        system_instruction=build_system_prompt(agency_name, greeting=tenant_settings.greeting),
+        # The tenant's zone, not the server's: the prompt renders the
+        # current time in it so the agent can resolve "tomorrow" and "in
+        # half an hour" instead of guessing (it guessed six hours wrong
+        # on the 2026-12-08 test call).
+        system_instruction=build_system_prompt(
+            agency_name, greeting=tenant_settings.greeting, time_zone=tenant_settings.time_zone
+        ),
         tools=gemini_tools,
         voice_name=tenant_settings.voice_name,
     ) as gemini_session:

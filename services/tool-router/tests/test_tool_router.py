@@ -218,6 +218,8 @@ def test_tools_schema_lists_all_tools(client):
         "update_lead_qualification",
         "check_calendar_slots",
         "book_site_visit",
+        "reschedule_appointment",
+        "cancel_appointment",
     }
 
 

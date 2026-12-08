@@ -24,6 +24,7 @@ from datetime import datetime, timedelta
 import asyncpg
 from pydantic import BaseModel, Field
 
+from calendar_client import parse_iso_datetime
 from tools._calendar_context import get_calendar_client
 
 
@@ -50,7 +51,7 @@ async def check_calendar_slots(
     client = await get_calendar_client(connection, tenant_id)
 
     if args.preferred_start:
-        preferred = client.normalize_datetime(datetime.fromisoformat(args.preferred_start))
+        preferred = client.normalize_datetime(parse_iso_datetime(args.preferred_start))
         verdict = await client.evaluate_slot(preferred, duration_minutes=args.duration_minutes)
         if verdict.available:
             # available_slots is populated either way, so a caller that
@@ -68,7 +69,7 @@ async def check_calendar_slots(
             "available_slots": [s.to_dict() for s in alternatives],
         }
 
-    time_min = datetime.fromisoformat(args.earliest) if args.earliest else datetime.now(client.time_zone)
+    time_min = parse_iso_datetime(args.earliest) if args.earliest else datetime.now(client.time_zone)
     time_min = client.normalize_datetime(time_min)
     time_max = time_min + timedelta(days=args.search_days)
 

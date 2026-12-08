@@ -165,3 +165,66 @@ def test_booking_requires_the_exact_slot_the_tool_returned():
     given; a retyped time can miss by the minutes that matter."""
     prompt = build_system_prompt()
     assert "exact start and end the tool returned" in prompt
+
+
+def test_prompt_states_the_current_time_and_zone():
+    """The 2026-12-08 call asked to come "in half an hour" and was booked
+    six hours later: nothing in the prompt said what time it was, so the
+    model resolved the phrase against a guess."""
+    from datetime import datetime
+    from zoneinfo import ZoneInfo
+
+    prompt = build_system_prompt(
+        time_zone="America/Chicago",
+        now=datetime(2026, 12, 8, 6, 31, tzinfo=ZoneInfo("America/Chicago")),
+    )
+    assert "Tuesday 8 December 2026, 6:31 AM" in prompt
+    assert "America/Chicago" in prompt
+
+
+def test_prompt_renders_the_time_for_speech_not_for_a_machine():
+    """A model reading "2026-12-08T06:31:00-06:00" aloud to a caller is a
+    worse failure than it not knowing the time at all."""
+    from datetime import datetime
+    from zoneinfo import ZoneInfo
+
+    prompt = build_system_prompt(
+        now=datetime(2026, 12, 8, 6, 31, tzinfo=ZoneInfo("America/Chicago"))
+    )
+    assert "2026-12-08T06:31" not in prompt
+
+
+def test_greeting_does_not_precede_the_introduction():
+    """Call 1 opened "Hello, how can I help you today? This is Natasha,
+    Lineage's virtual AI assistant." -- one turn, but backwards, so it
+    lands as two greetings."""
+    prompt = build_system_prompt()
+    assert "Open by saying who you are" in prompt
+
+
+def test_prompt_forbids_booking_on_a_question():
+    """"Can I come in half an hour?" was answered by booking it."""
+    prompt = build_system_prompt()
+    assert "A question about a time is not permission to book it" in prompt
+
+
+def test_prompt_routes_rescheduling_away_from_a_second_booking():
+    """Asked to move a visit, the agent called book_site_visit again and
+    reported it as an update. Two appointments, one of them invisible to
+    the caller."""
+    prompt = build_system_prompt()
+    assert "reschedule_appointment" in prompt
+    assert "Do **not** call `book_site_visit` again" in prompt
+
+
+def test_prompt_requires_a_tool_behind_a_cancellation():
+    """The agent said "I've cancelled the viewing" with no cancel tool in
+    existence. Nothing was cancelled and nobody found out."""
+    prompt = build_system_prompt()
+    assert "cancel_appointment" in prompt
+    assert "Nothing else cancels" in prompt
+
+
+def test_prompt_handles_more_than_one_booking():
+    prompt = build_system_prompt()
+    assert "needs_disambiguation" in prompt

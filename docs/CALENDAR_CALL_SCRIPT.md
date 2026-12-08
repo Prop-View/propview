@@ -63,9 +63,23 @@ cd services/tool-router && python -u -m uvicorn main:app --port 8000
 cd services/orchestrator && python -u main.py calendar-test-001
 ```
 
+To keep a readable log of terminal 2, pick the one that matches your
+shell — `Tee-Object` is PowerShell only and is a parse error in Git Bash:
+
+```bash
+# Git Bash
+python -u main.py calendar-test-001 2>&1 | tee ../../logs/calendar-test-001.log
+```
 ```powershell
-# 3 — browser client. Tee the log so you can read it afterwards:
-#   python -u main.py calendar-test-001 | Tee-Object -FilePath call.log
+# PowerShell
+python -u main.py calendar-test-001 2>&1 | Tee-Object -FilePath ..\..\logs\calendar-test-001.log
+```
+
+`python -u` matters in both: without it the pipe buffers and the terminal
+looks hung while the call is running.
+
+```powershell
+# 3 — browser client
 Get-Content services\orchestrator\.env | ForEach-Object { if ($_ -match
 '^\s*([A-Z_][A-Z0-9_]*)\s*=\s*(.*)$') { Set-Item -Path
 "env:$($matches[1])" -Value $matches[2].Trim() } }

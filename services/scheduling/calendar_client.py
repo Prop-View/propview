@@ -31,6 +31,7 @@ from zoneinfo import ZoneInfo
 
 from google.oauth2.credentials import Credentials
 from googleapiclient.discovery import build
+from googleapiclient.errors import HttpError
 
 DEFAULT_BUSINESS_HOURS = (9, 17)  # 9am-5pm, tenant-local time (see book_appointment's tz note)
 DEFAULT_SLOT_MINUTES = 30
@@ -192,8 +193,8 @@ class GoogleCalendarClient:
         # "can't compare offset-naive and offset-aware datetimes".
         return [
             TimeSlot(
-                self.normalize_datetime(_parse_google_datetime(b["start"])),
-                self.normalize_datetime(_parse_google_datetime(b["end"])),
+                self.normalize_datetime(parse_iso_datetime(b["start"])),
+                self.normalize_datetime(parse_iso_datetime(b["end"])),
             )
             for b in busy
         ]
@@ -206,6 +207,7 @@ class GoogleCalendarClient:
         business_hours: tuple[int, int] | None = None,
         max_results: int = 3,
         min_notice_minutes: int | None = None,
+        ignore_busy_within: "TimeSlot | None" = None,
     ) -> list[TimeSlot]:
         """Candidate slots at `duration_minutes` granularity within the
         tenant's bookable hours, minus whatever Google's freebusy API
@@ -217,6 +219,15 @@ class GoogleCalendarClient:
         search a specific range regardless of configuration (and for the
         pre-018 call shape). Normal use leaves it None and gets the
         tenant's per-weekday schedule.
+
+        `ignore_busy_within` drops busy blocks that fall entirely inside
+        it, before the buffer is applied. Rescheduling needs this: the
+        appointment being moved is still in the diary, so its own event
+        (plus the buffer either side) makes the times around it look
+        taken, and a caller asking to push their 11:30 visit back to
+        12:00 would be told 12:00 is unavailable -- by themselves.
+        Matching is by window because freebusy returns no event ids at
+        all, only ranges.
 
         `min_notice_minutes` overrides the configured notice floor. Pass 0
         to check a specific slot that was already offered -- re-applying
@@ -260,6 +271,11 @@ class GoogleCalendarClient:
         busy = await asyncio.to_thread(
             self._list_busy_slots_sync, time_min - buffer, time_max + buffer
         )
+        if ignore_busy_within is not None:
+            busy = [
+                b for b in busy
+                if not (b.start >= ignore_busy_within.start and b.end <= ignore_busy_within.end)
+            ]
         if buffer:
             # Travel time: a slot may not touch either side of a real
             # commitment. Inflating the busy blocks keeps the overlap test
@@ -410,16 +426,88 @@ class GoogleCalendarClient:
         plan's risk register flags."""
         return await asyncio.to_thread(self._book_event_sync, slot, summary, description)
 
+    def _event_window_sync(self, event_id: str) -> "TimeSlot | None":
+        try:
+            event = self._service.events().get(calendarId=self._calendar_id, eventId=event_id).execute()
+        except HttpError:
+            return None
+        start = event.get("start", {}).get("dateTime")
+        end = event.get("end", {}).get("dateTime")
+        if not isinstance(start, str) or not isinstance(end, str):
+            # An all-day event has `date`, not `dateTime`. Nothing this
+            # system books looks like that, and guessing a window for one
+            # would exclude a whole day of real busy time. Anything else
+            # unreadable lands here too: None costs a reschedule its
+            # self-exclusion, which is a worse answer, not a crash.
+            return None
+        return TimeSlot(self.normalize_datetime(parse_iso_datetime(start)),
+                        self.normalize_datetime(parse_iso_datetime(end)))
 
-def _parse_google_datetime(value: str) -> datetime:
-    """Google's freebusy API returns UTC as a trailing 'Z'
-    ("2026-12-18T17:00:00Z"). datetime.fromisoformat only learned to
-    accept that in Python 3.11, and this project still supports 3.10 --
-    where it raises "Invalid isoformat string" instead.
+    async def event_window(self, event_id: str) -> "TimeSlot | None":
+        """When an existing event actually runs, or None if it cannot be
+        read. Used to exclude an appointment from the availability check
+        that is about to move it."""
+        return await asyncio.to_thread(self._event_window_sync, event_id)
 
-    This was invisible for as long as the connected calendar had no
-    events at all: an empty busy list never reaches the parser. The
-    first real booking made every availability check raise.
+    def _cancel_event_sync(self, event_id: str) -> bool:
+        try:
+            self._service.events().delete(calendarId=self._calendar_id, eventId=event_id).execute()
+            return True
+        except HttpError as exc:
+            # 404 (never existed, or already deleted) and 410 (gone) both
+            # mean the diary is already in the state the caller asked
+            # for. Reporting failure would have the agent apologise for
+            # not doing something that is done.
+            if exc.resp.status in (404, 410):
+                return False
+            raise
+
+    async def cancel_event(self, event_id: str) -> bool:
+        """True if this call removed it, False if it was already gone.
+
+        Both are success from the caller's point of view; the
+        distinction exists so the tool can tell "cancelled" from
+        "there was nothing there" in its own logging.
+        """
+        return await asyncio.to_thread(self._cancel_event_sync, event_id)
+
+    def _move_event_sync(self, event_id: str, slot: TimeSlot) -> None:
+        self._service.events().patch(
+            calendarId=self._calendar_id,
+            eventId=event_id,
+            body={"start": {"dateTime": slot.start.isoformat()},
+                  "end": {"dateTime": slot.end.isoformat()}},
+        ).execute()
+
+    async def move_event(self, event_id: str, slot: TimeSlot) -> None:
+        """Patch an existing event to a new time, keeping its id.
+
+        Deliberately a patch rather than delete-then-insert: the id is
+        what `appointments.calendar_event_id` holds, so recreating it
+        would orphan the row if the insert failed after the delete
+        succeeded -- exactly the half-applied state rescheduling exists
+        to prevent. A patch is one call that either moves it or does
+        not.
+        """
+        await asyncio.to_thread(self._move_event_sync, event_id, slot)
+
+
+def parse_iso_datetime(value: str) -> datetime:
+    """datetime.fromisoformat, but accepting the trailing 'Z' it will
+    not take before Python 3.11 ("2026-12-18T17:00:00Z").
+
+    Both ends of this system emit it. Google's freebusy API returns UTC
+    that way -- invisible for as long as the connected calendar had no
+    events, because an empty busy list never reaches a parser, and then
+    every availability check raised on the first real booking. And
+    Gemini writes it into tool arguments unprompted, where the same
+    ValueError surfaces as a 422 on a perfectly valid ISO 8601 string:
+    two check_calendar_slots calls died that way on the 2026-12-08 test
+    call.
+
+    Public, and named for the format rather than the source, because
+    fixing only the half you happened to find is how this bug survived
+    its first fix.
     """
     if value.endswith(("Z", "z")):
         value = value[:-1] + "+00:00"
