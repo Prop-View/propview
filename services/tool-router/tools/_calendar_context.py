@@ -45,7 +45,17 @@ async def get_calendar_client(connection: asyncpg.Connection, tenant_id: str) ->
     # alternative but doesn't require both for MVP; a tenant configured
     # with a different provider string gets the same clear error rather
     # than silently being treated as Google.
-    if row["calendar_provider"] != "google":
+    # 'google_calendar', not 'google' -- this must match exactly what the
+    # writers store, and both of them store 'google_calendar':
+    # admin-api/calendar_oauth.py's callback and the manual
+    # PUT /admin/tenants/{id}/calendar-credentials endpoint. This check
+    # read "google" until 2026-12-08, so a tenant that genuinely completed
+    # the OAuth flow was still rejected here -- and because this raises
+    # CalendarNotConfiguredError (a ValueError -> 422), the failure was
+    # indistinguishable from "no calendar connected at all". Nothing caught
+    # it because tests/test_booking.py's fixture inserted 'google' too,
+    # agreeing with this bug rather than with the real writers.
+    if row["calendar_provider"] != "google_calendar":
         raise CalendarNotConfiguredError(tenant_id)
 
     credentials_dict = json.loads(decrypt(row["encrypted_calendar_credentials"]))

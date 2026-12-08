@@ -25,7 +25,23 @@ router = APIRouter()
 _SLUG_RE = re.compile(r"^[a-z0-9][a-z0-9-]{0,62}$")
 _GOOGLE_AUTH_ENDPOINT = "https://accounts.google.com/o/oauth2/v2/auth"
 _GOOGLE_TOKEN_ENDPOINT = "https://oauth2.googleapis.com/token"
-_CALENDAR_SCOPE = "https://www.googleapis.com/auth/calendar.events"
+# Two scopes, space-separated, because the two halves of the booking flow
+# need different authority and calendar.events alone silently covers only
+# one of them: it authorizes events().insert (book_event) but NOT
+# freebusy().query (find_open_slots), which Google's reference lists as
+# accepting calendar.readonly, calendar, or calendar.events.freebusy only.
+# With events-only, connecting succeeds and every availability check then
+# 403s with "insufficient authentication scopes" -- a failure that reads
+# like a broken credential rather than a missing scope.
+# calendar.events.freebusy is the narrowest addition that works; granting
+# calendar or calendar.readonly would also hand us read access to the
+# agent's event *contents*, which this product has no reason to see.
+# NOTE: changing this does not upgrade already-issued tokens -- any tenant
+# connected before this change must re-run the connect flow.
+_CALENDAR_SCOPE = (
+    "https://www.googleapis.com/auth/calendar.events"
+    " https://www.googleapis.com/auth/calendar.events.freebusy"
+)
 
 
 @router.get(
@@ -193,6 +209,19 @@ async def google_calendar_callback(
             detail="Google did not return a refresh token; reconnect and grant offline access",
         )
 
+    # Google's token response carries access_token/refresh_token/scope/
+    # expires_in but NOT client_id/client_secret -- those are this app's
+    # own credentials, so Google has no reason to echo them back. The
+    # consumer needs all three: google.oauth2.credentials.Credentials
+    # cannot refresh an access token from a refresh_token alone (see
+    # scheduling/calendar_client.py, whose docstring documents the stored
+    # blob as {refresh_token, client_id, client_secret}). Storing only
+    # Google's raw response left every OAuth-connected tenant raising
+    # KeyError: 'client_id' on the first real calendar call, while the
+    # manual PUT /calendar-credentials path -- where a human pastes a
+    # blob already containing all three -- worked fine. Merged here so the
+    # stored credential is self-contained and both paths agree.
+    credentials = {**credentials, "client_id": client_id, "client_secret": client_secret}
     encrypted_credentials = encrypt(json.dumps(credentials))
     async with tenant_connection(tenant_id) as conn:
         await conn.execute(

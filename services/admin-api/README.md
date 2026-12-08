@@ -18,6 +18,25 @@ The local dashboard runs at `http://localhost:5173` and the Admin API at
 `http://localhost:8001`. `CORS_ORIGINS` in `.env.example` matches the
 Vite default; update it if the dashboard is served from another origin.
 
+### Bootstrapping an owner account for local dev
+
+Every owner-gated route (dashboard session login, Calendar OAuth connect,
+the localities endpoints) is unreachable on a fresh database: `POST
+/auth/signup` emails a verification link, `email_provider.py` has no dev
+transport and 503s without a real `SMTP_HOST`/`SMTP_FROM`, and even past
+that the verification token is stored only hashed -- there's no way to
+recover it locally either way.
+
+```bash
+cd services/admin-api
+python bootstrap_owner.py --tenant-id default --email you@example.com
+```
+
+Writes the same `account_users` row signup would have, pre-verified,
+through `tenant_connection()`. Prints a generated password if
+`--password` is omitted. Dev only -- a real deployment still onboards
+through signup plus a real SMTP transport.
+
 ## Auth
 
 Closes `infra/observability/SECURITY_AUDIT.md` section 3's "no
@@ -152,8 +171,29 @@ GET /auth/calendar/google/callback
 
 The flow signs tenant-bound, expiring state, consumes it once, exchanges
 the authorization code, and stores credentials encrypted at rest. The
-callback's provider exchange is tested with a fake HTTP client. A real
-Google account authorization has not been verified.
+callback's provider exchange is tested with a fake HTTP client.
+
+**Live-verified against a real Google account, 2026-12-07** (tenant
+`default`): the full connect -> consent -> callback -> encrypted storage
+path, confirmed directly in the database (`calendar_provider=
+'google_calendar'`, credentials non-null) and via the `audit_log`
+`calendar.oauth_connected` entry. `_CALENDAR_SCOPE` was fixed before this
+run -- it previously requested `calendar.events` only, which authorizes
+`events().insert` but not `freebusy().query` (Google's reference accepts
+`calendar.readonly`/`calendar`/`calendar.events.freebusy` for that call),
+a gap that would have let a tenant connect successfully and then 403 on
+every single availability check. Full procedure, including two real
+PowerShell/Swagger gotchas hit along the way, is in CLAUDE.md section 33.
+
+**Still unverified**: a live `find_open_slots()` call actually succeeding
+against this connection -- i.e. that the `calendar.events.freebusy` grant
+works end-to-end in practice, not just that Google's consent screen
+accepted the request for it. See `services/scheduling/calendar_client.py`.
+
+Requires `GOOGLE_OAUTH_CLIENT_ID`/`_CLIENT_SECRET`/`_REDIRECT_URI`/
+`_STATE_SECRET` in `.env` (none in `.env.example` by design -- never
+commit real values, section 7). Also requires an owner account to call
+`/connect` -- see "Bootstrapping an owner account" above.
 
 ## Webhooks and notifications
 
@@ -345,14 +385,19 @@ claimed as live-verified.
 - [x] Lead and appointment updates, listing update/delete and CSV upload,
       plus a tenant-scoped knowledge-document upload wrapper.
 - [x] Google Calendar OAuth state flow and encrypted credential storage;
-      real Google account authorization remains unverified.
+      **live-verified against a real Google account 2026-12-07** (connect
+      through encrypted storage). A real `find_open_slots()` freebusy
+      call against the connection is still unverified.
 - [x] Per-tenant webhook configuration, encrypted signing secrets,
       delivery log, retries, and email notification outbox.
 - [x] SMTP-default email adapter and published OpenAPI documentation.
 - [x] Browser dashboard uses the owner/agent session API; machine API
       keys are not stored in browser local storage.
-- [ ] Configure and live-verify SMTP and Google Calendar with real
-      provider accounts; run the dispatcher from a production scheduler.
+- [x] Google Calendar live-verified against a real provider account
+      (see above) -- [ ] the freebusy call itself is the remaining piece.
+- [ ] Configure and live-verify SMTP with a real provider account --
+      signup is currently unusable without it (503 on every attempt, no
+      dev transport); run the dispatcher from a production scheduler.
 - [x] Phase 5 billing foundation: test-mode subscription creation, signed
       idempotent webhooks, and non-enforcing monthly usage warnings.
       Real Razorpay payments and webhook delivery remain unverified.

@@ -67,7 +67,7 @@ async def _seed() -> None:
     await conn.execute(
         """
         INSERT INTO tenant_settings (tenant_id, calendar_provider, encrypted_calendar_credentials)
-        VALUES ($1, 'google', $2)
+        VALUES ($1, 'google_calendar', $2)
         """,
         TEST_TENANT,
         encrypt(json.dumps(FAKE_CALENDAR_CREDS)),
