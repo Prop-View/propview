@@ -57,6 +57,45 @@ for the same latency reason as above. Revisit if/when a real event bus is
 provisioned for other reasons (e.g. cross-service lead/notification
 fan-out) and this signal is cheap to also publish there.
 
+## Minimum speech duration — and the honest cost to the 80ms target
+
+Silero's `VADIterator` triggers on the **first** 32ms window above
+threshold. That is the right default for "is anyone talking", and the
+wrong one for "should I cut the agent off mid-word": a cough, a breath, a
+keyboard knock or a scrap of room noise fires it exactly as readily as a
+caller genuinely interrupting.
+
+**Measured on the 2026-12-03 Tier 3 call: 12 of 13 predictive barge-ins
+were false.** The tell is in the orchestrator's own telemetry — a real
+barge-in is followed within milliseconds by Gemini's own `interrupted`
+event, because Gemini heard the same speech we did. Exactly one of the
+thirteen had that confirmation. The other twelve cleared the playout
+queue while the agent was speaking and nothing else happened, which the
+caller hears as a sentence breaking apart and then resuming from the
+middle — Gemini was never interrupted, so it keeps streaming the rest of
+that turn into a queue we just emptied.
+
+`SpeechActivityDetector(min_speech_duration_ms=...)` now holds a start
+back until speech has persisted that long, defaulting to **200ms**
+(`VAP_MIN_SPEECH_MS` overrides it). A start that ends before it qualifies
+is dropped together with its end, so callers never see an unpaired event.
+The reported `sample_offset` is still the true onset, not the moment we
+decided to believe it.
+
+**This is a real trade against PROP-203's <80ms barge-in target, stated
+plainly rather than papered over**: worst-case barge-in latency is now
+roughly 200ms plus processing. Two things make that the right call here.
+A quarter-second is still well inside what a caller experiences as the
+agent stopping immediately. And on the one *confirmed* barge-in in that
+call, Gemini's own reactive `interrupted` arrived just 19ms after the
+predictive one — so on that sample the predictive path bought almost
+nothing, while its false positives cost a dozen broken sentences. One
+sample is not a trend, and the 80ms number should be re-measured against
+a real call before anyone concludes the predictive path is redundant.
+
+`min_speech_duration_ms=0` restores the original hair-trigger behaviour
+exactly, so the trade can be measured rather than argued about.
+
 ## What's explicitly out of scope here (see `../orchestrator/README.md`)
 
 - **AEC3 (PROP-201)**: doesn't apply to this architecture. The caller is
@@ -69,6 +108,13 @@ fan-out) and this signal is cheap to also publish there.
   not silently approximated.
 
 ## Testing
+
+**Verified 2026-12-03**: 9/9 passing (was 4/4). The five new cases cover
+the minimum-speech-duration behaviour against the real ONNX model, not a
+mock: a 64ms burst of genuine speech is correctly ignored, sustained
+speech is still reported, the onset timestamp is unshifted,
+every reported end has a reported start, and `min_speech_duration_ms=0`
+reproduces the old hair trigger.
 
 ```bash
 cd services/vap-sidecar

@@ -30,10 +30,59 @@ curl -X PUT localhost:8001/admin/tenants/default/calendar-credentials \
   -d '{"provider": "google", "credentials": {"refresh_token": "...", "client_id": "...", "client_secret": "..."}}'
 ```
 
-SMS/WhatsApp use plain env vars (`TWILIO_ACCOUNT_SID`, `TWILIO_AUTH_TOKEN`,
-`TWILIO_SMS_FROM_NUMBER`, `TWILIO_WHATSAPP_FROM_NUMBER`) — not
-per-tenant encrypted storage like calendar credentials, since this MVP
-runs one Twilio account for all tenants (see `infra/telephony/`).
+Twilio account credentials remain service-level configuration
+(`TWILIO_ACCOUNT_SID`, `TWILIO_AUTH_TOKEN`). The SMS and WhatsApp sender
+numbers can be configured per tenant in `tenant_settings`; the
+environment sender numbers are local-development fallbacks. The
+orchestrator, booking tools, and follow-up scan pass the resolved sender
+to `sms_dispatch.py` explicitly. Successfully sent booking, transfer,
+and follow-up SMS messages are recorded in the tenant-scoped
+`usage_events` ledger; failed sends are not counted.
+
+Operational settings are managed through
+`PUT /admin/tenants/{tenant_id}/settings` (see
+`../admin-api/README.md`). Calendar booking uses each tenant's time zone
+and business hours when interpreting and searching appointment slots.
+
+## What makes a slot offerable
+
+`find_open_slots` subtracts three things from the raw calendar, not one.
+Each is a per-tenant setting with a default, and each exists because
+freebusy alone offers slots a real agent cannot honour:
+
+| Setting | Default | What it does |
+|---|---|---|
+| `booking_hours` (migration 018) | falls back to `business_hours_start_hour`/`_end_hour` | Per-weekday bookable window. A day set to `null` is closed — before this, one flat pair offered Sunday 9am to anyone who asked. |
+| `booking_buffer_minutes` (019) | 30 | Travel time. A slot may not touch either side of a real commitment: freebusy calls 12:00 free when an event ends at 12:00, but the agent is still across town. The freebusy query window is widened by the same amount, because an event ending shortly *before* the search range still eats the first slot. |
+| `booking_min_notice_minutes` (019) | 120 | How far ahead the agent may offer. Nothing before `now + notice` is generated at all, and the floor is rounded up onto the slot grid — "now + 2h" is 10:48:33, which is not an offer a caller can act on. |
+
+## Answering a caller who named a time
+
+`find_open_slots` answers "what have you got?". A caller who says
+"Thursday at 2" is asking something else, and `check_calendar_slots`
+routes that to two methods built for it:
+
+- `evaluate_slot` returns a verdict on that exact time, with a reason
+  when the answer is no: `already_booked`, `outside_hours`,
+  `closed_that_day`, `too_soon` or `in_the_past`. The reason is the
+  point — those are five different sentences to say to a caller, and an
+  agent that only knows "no" says the wrong one. The policy reasons are
+  decided locally and short-circuit before any Google call.
+- `find_alternatives` ranks what to offer instead: up to two nearest
+  times the same day, then one at the same clock time on a later day,
+  then the soonest remaining with at most one per day. Three offers
+  should be three *choices* — three near-2pm-Thursday times bury the
+  caller whose Thursday is the problem, and 9:00 plus 9:30 on one day is
+  one option read out twice. One freebusy query covers the whole
+  horizon and the ranking is local; probing each candidate day would be
+  a round trip per day inside a live conversation (§8's latency note).
+
+The buffer is a fact about real availability, so it applies everywhere.
+The notice floor is a policy about what to *offer*, so
+`book_site_visit`'s re-check-under-lock passes `min_notice_minutes=0`
+explicitly: re-applying it there would reject a slot that was
+legitimately offered moments earlier and merely drifted inside the
+window while the caller was still talking.
 
 ## Double-booking prevention (Sprint 4 risk register)
 
@@ -49,9 +98,32 @@ requirement, given this MVP runs one Redis instance.
 
 ## Not live-verified
 
-Neither Google Calendar nor Twilio has real credentials available in
-this environment — same category of gap as PROP-101/102 (Twilio
-SIP/GCP). Tested against mocks instead:
+Twilio has no funded account here. **Google Calendar now does** — a real
+account was connected via OAuth on 2026-12-07 (procedure in the root
+`CLAUDE.md` §33), and `freebusy.query` has been exercised against it for
+real, and so has `events().insert()`: a verification script booked a
+clearly-labelled test event, read it back through freebusy, confirmed
+the buffer withheld the slots either side of it (10:30 and 12:00 around
+an 11:00-12:00 event, with 10:00 and 12:30 still offered), then deleted
+it. The per-weekday schedule, travel buffer and notice floor are all
+read from `tenant_settings` and applied live, the floor confirmed
+binding at 300 and 480 minutes and landing on clean slot boundaries.
+
+**That run found a bug nothing else could have.** Google returns busy
+times as a trailing `Z` (`2026-12-18T17:00:00Z`), which
+`datetime.fromisoformat` only accepts from Python 3.11 — on 3.10 it
+raises `Invalid isoformat string`. An empty busy list never reaches the
+parser, so a connected calendar with no events looked perfectly healthy
+right up until the first real booking, at which point every availability
+check would have raised. Fixed in `_parse_google_datetime`, with a
+regression test; the mocked tests had always used offset-qualified
+strings Google does not actually send.
+
+**Still unverified live**: booking through the full `book_site_visit`
+tool path (Redis lock + `appointments` row + SMS), as opposed to
+`book_event` alone — the Twilio account is unfunded.
+
+Tested against mocks otherwise:
 - `tests/test_calendar_client.py` — mocks `googleapiclient`, verifies
   the business-hours/overlap slot computation and the booking request
   shape. 4/4 passing.
@@ -86,8 +158,13 @@ python -m pytest tests/ -v
 - [x] Redis distributed locking on calendar slot keys during booking
       (Sprint 4 risk mitigation) — simplified to a single-instance lock,
       see above.
-- [ ] Live-verified against a real Google Calendar / Twilio account — no
-      real credentials available in this environment.
+- [x] Live-verified against a real Google Calendar — `freebusy.query`,
+      `events().insert()`, the travel buffer against a real busy block,
+      and the notice floor all confirmed against a real connected
+      account 2026-12-08. Booking via the full `book_site_visit` tool
+      path (Redis + SMS) is still mock-only; see "Not live-verified".
+- [ ] Live-verified against a real Twilio account — no funded account
+      available in this environment.
 - [ ] E2E API testing for appointment booking and lead capture (PROP-406)
       — tracked in `../../tests/integration/`.
 - [x] PROP-503 (SIP call transfer) / PROP-504 (pre-transfer webhook) —

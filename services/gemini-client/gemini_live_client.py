@@ -19,7 +19,7 @@ from __future__ import annotations
 import asyncio
 import logging
 import os
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Sequence
 from dataclasses import dataclass
 
 from google import genai
@@ -28,6 +28,10 @@ from google.genai import types
 INPUT_SAMPLE_RATE_HZ = 16000
 OUTPUT_SAMPLE_RATE_HZ = 24000
 DEFAULT_MODEL = "gemini-3.8-live"
+
+# BCP-47. Pins the Live API's output language so it cannot drift
+# mid-call -- see the note in __init__.
+DEFAULT_LANGUAGE_CODE = "en-US"
 logger = logging.getLogger(__name__)
 
 # All 30 prebuilt voices Gemini Live/TTS currently share, with Google's own
@@ -67,11 +71,42 @@ class Interrupted:
 
 @dataclass
 class ToolCallRequest:
-    """The model wants to call a function. Reply with GeminiLiveSession.send_tool_response()."""
+    """The model wants to call a function. Reply with
+    GeminiLiveSession.send_tool_response(), or -- when `batch_size` > 1 --
+    collect the whole batch and reply once with send_tool_responses().
+
+    Gemini batches parallel function calls into a *single* `toolCall`
+    message carrying a list, and the Live API expects every response for
+    that message to come back together (`send_tool_response` takes "a
+    FunctionResponse-like object or list of FunctionResponse-like
+    objects"). Replying one at a time lets the model treat the first
+    response as satisfying the tool phase and begin generating, then
+    generate *again* when the second arrives -- audible on a real call as
+    the same sentence spoken twice.
+
+    These two fields let a consumer that cares reassemble the batch
+    without changing the event stream's shape. A consumer that doesn't
+    care can keep replying per call: `batch_size` is 1 for the
+    overwhelmingly common single-call message, where per-call and batched
+    replies are identical.
+    """
 
     id: str
     name: str
     args: dict
+    batch_size: int = 1
+    batch_index: int = 0
+
+
+@dataclass
+class ToolResponse:
+    """One tool's result, ready to be sent back. A list of these replies
+    to a whole batched `toolCall` message in one go -- see
+    GeminiLiveSession.send_tool_responses()."""
+
+    call_id: str
+    name: str
+    response: dict
 
 
 @dataclass
@@ -111,6 +146,8 @@ class GeminiLiveSession:
         system_instruction: str | None = None,
         tools: list[types.Tool] | None = None,
         voice_name: str | None = None,
+        language_code: str | None = None,
+        start_sensitivity_high: bool = True,
     ):
         self._client = genai.Client(api_key=api_key or os.environ["GEMINI_API_KEY"])
         self._model = model or os.environ.get("GEMINI_LIVE_MODEL", DEFAULT_MODEL)
@@ -123,12 +160,55 @@ class GeminiLiveSession:
         # connect-time error rather than guessed at here, in case Google
         # adds voices this list hasn't caught up to yet.
         resolved_voice_name = voice_name or os.environ.get("GEMINI_VOICE_NAME")
+
+        # Left unset, the Live API infers the output language from the
+        # caller's audio on every turn. On the 2026-12-06 call 006 it
+        # switched to Spanish twice, mid-conversation, in response to
+        # input it could not make out -- once after a non-committal
+        # "Mhm." and once after a caller utterance it transcribed as
+        # Spanish that was not Spanish. Both times it repeated its own
+        # previous English answer in Spanish and the caller had to talk
+        # it back. Pinning the language removes the inference.
+        #
+        # This is deliberately a single value, not per-tenant: a
+        # bilingual deployment would want the inference back, and that
+        # is a different feature from "do not randomly change language
+        # mid-call". GEMINI_LANGUAGE_CODE="" restores the old behaviour.
+        resolved_language_code = language_code
+        if resolved_language_code is None:
+            resolved_language_code = os.environ.get("GEMINI_LANGUAGE_CODE", DEFAULT_LANGUAGE_CODE)
+
         speech_config = None
-        if resolved_voice_name:
-            speech_config = types.SpeechConfig(
-                voice_config=types.VoiceConfig(
+        if resolved_voice_name or resolved_language_code:
+            voice_config = None
+            if resolved_voice_name:
+                voice_config = types.VoiceConfig(
                     prebuilt_voice_config=types.PrebuiltVoiceConfig(voice_name=resolved_voice_name)
                 )
+            speech_config = types.SpeechConfig(
+                voice_config=voice_config,
+                language_code=resolved_language_code or None,
+            )
+
+        # Gemini runs its own server-side VAD to decide when the caller
+        # has interrupted. Left unconfigured it used defaults, and on the
+        # 2026-12-06 call its `interrupted` event arrived **1450ms and
+        # 2200ms after** our local VAD saw the same speech -- the whole
+        # of which the agent spends still talking over the caller.
+        #
+        # Raising start sensitivity asks Gemini to call speech earlier.
+        # It cannot be verified from here (the latency is a property of
+        # Google's detector, not of this code), so the gap between our
+        # `vap_predictive` and Gemini's `interrupted` in the structured
+        # log is the measurement: compare it against the numbers above.
+        # `start_sensitivity_high=False` restores the previous default
+        # so the two are comparable on consecutive calls.
+        realtime_input_config = None
+        if start_sensitivity_high:
+            realtime_input_config = types.RealtimeInputConfig(
+                automatic_activity_detection=types.AutomaticActivityDetection(
+                    start_of_speech_sensitivity=types.StartSensitivity.START_SENSITIVITY_HIGH,
+                ),
             )
 
         self._config = types.LiveConnectConfig(
@@ -136,6 +216,7 @@ class GeminiLiveSession:
             system_instruction=system_instruction,
             tools=tools,
             speech_config=speech_config,
+            realtime_input_config=realtime_input_config,
             input_audio_transcription=types.AudioTranscriptionConfig(),
             output_audio_transcription=types.AudioTranscriptionConfig(),
             session_resumption=types.SessionResumptionConfig(),
@@ -227,6 +308,28 @@ class GeminiLiveSession:
                 function_responses=types.FunctionResponse(id=call_id, name=name, response=response)
             )
 
+    async def send_tool_responses(self, responses: Sequence[ToolResponse]) -> None:
+        """Reply to every call of one batched `toolCall` message at once.
+
+        The Live API takes "a FunctionResponse-like object or list of
+        FunctionResponse-like objects" -- verified against the installed
+        google-genai, not from docs. Sending a batch one response at a
+        time makes the model generate once per response; see
+        ToolCallRequest's docstring.
+        """
+        if not responses:
+            return
+        async with self._session_lock:
+            session = self._session
+            if session is None:
+                raise RuntimeError("GeminiLiveSession must be entered before sending tool responses")
+            await session.send_tool_response(
+                function_responses=[
+                    types.FunctionResponse(id=r.call_id, name=r.name, response=r.response)
+                    for r in responses
+                ]
+            )
+
     async def send_text(self, text: str, end_of_turn: bool = True) -> None:
         """Send text as a user turn. Mainly for testing without a mic/real call."""
         async with self._session_lock:
@@ -259,27 +362,44 @@ class GeminiLiveSession:
                     self._session_resumption_handle = resumption_update.new_handle
 
                 if message.tool_call:
-                    for call in message.tool_call.function_calls:
-                        yield ToolCallRequest(id=call.id, name=call.name, args=call.args or {})
+                    batch = list(message.tool_call.function_calls or ())
+                    for index, call in enumerate(batch):
+                        yield ToolCallRequest(
+                            id=call.id,
+                            name=call.name,
+                            args=call.args or {},
+                            batch_size=len(batch),
+                            batch_index=index,
+                        )
 
                 content = message.server_content
                 if content is not None:
                     if content.interrupted:
                         yield Interrupted()
 
-                    if content.input_transcription and content.input_transcription.text:
-                        yield TranscriptChunk(
-                            speaker="caller",
-                            text=content.input_transcription.text,
-                            finished=bool(content.input_transcription.finished),
-                        )
-
-                    if content.output_transcription and content.output_transcription.text:
-                        yield TranscriptChunk(
-                            speaker="agent",
-                            text=content.output_transcription.text,
-                            finished=bool(content.output_transcription.finished),
-                        )
+                    # `finished` is a field in its own right ("the bool
+                    # indicates the end of the transcription"), and the
+                    # message carrying it has no text of its own. Gating
+                    # the yield on `.text` therefore swallowed every
+                    # end-of-utterance marker: consumers saw one unbroken
+                    # stream per speaker and never learned where an
+                    # utterance ended. Downstream that silently disabled
+                    # per-turn transcripts, the ack filler and the Fair
+                    # Housing check, all three of which key off `finished`.
+                    # Observed on the 2026-12-05 call: a whole conversation
+                    # stored as exactly two rows, every caller utterance
+                    # concatenated into one and every agent utterance into
+                    # the other.
+                    for field, speaker in (
+                        (content.input_transcription, "caller"),
+                        (content.output_transcription, "agent"),
+                    ):
+                        if field is not None and (field.text or field.finished):
+                            yield TranscriptChunk(
+                                speaker=speaker,
+                                text=field.text or "",
+                                finished=bool(field.finished),
+                            )
 
                     if content.model_turn:
                         for part in content.model_turn.parts:

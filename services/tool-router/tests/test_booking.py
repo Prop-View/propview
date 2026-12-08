@@ -6,7 +6,7 @@ environment (see calendar_client.py / sms_dispatch.py docstrings). Seeds
 a tenant_settings row with real Fernet-encrypted (fake) credentials, the
 same round trip ../admin-api/main.py's PUT endpoint produces.
 
-Run: DATABASE_URL=postgresql://propview_app:devpassword@localhost/propview_dev \
+Run: DATABASE_URL=postgresql://propview_app:devpassword@localhost:5433/propview_dev \
      ENCRYPTION_KEY=<fernet key> REDIS_URL=redis://localhost:6379 \
      python -m pytest tests/test_booking.py -v
 """
@@ -16,6 +16,7 @@ import os
 import sys
 from datetime import datetime, timedelta
 from pathlib import Path
+from zoneinfo import ZoneInfo
 from unittest.mock import MagicMock, patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
@@ -27,7 +28,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 sys.path.append(str(Path(__file__).resolve().parent.parent.parent / "admin-api"))
 sys.path.append(str(Path(__file__).resolve().parent.parent.parent / "scheduling"))
 
-os.environ.setdefault("DATABASE_URL", "postgresql://propview_app:devpassword@localhost/propview_dev")
+os.environ.setdefault("DATABASE_URL", "postgresql://propview_app:devpassword@localhost:5433/propview_dev")
 os.environ.setdefault("ENCRYPTION_KEY", "FG6ZzLBZnosF1kPSMHKpkDwpdPrinkzVBQ5I9CdMHEE=")  # test-only key
 os.environ.setdefault("REDIS_URL", "redis://localhost:6379")
 os.environ.setdefault("TWILIO_ACCOUNT_SID", "AC_test")
@@ -52,6 +53,7 @@ async def _seed() -> None:
     conn = await asyncpg.connect(os.environ["DATABASE_URL"])
     await conn.execute("SELECT set_config('app.tenant_id', $1, false)", TEST_TENANT)
     await conn.execute("DELETE FROM appointments WHERE tenant_id = $1", TEST_TENANT)
+    await conn.execute("DELETE FROM usage_events WHERE tenant_id = $1", TEST_TENANT)
     await conn.execute("DELETE FROM leads WHERE tenant_id = $1", TEST_TENANT)
     await conn.execute("DELETE FROM contacts WHERE tenant_id = $1", TEST_TENANT)
     await conn.execute("DELETE FROM properties WHERE tenant_id = $1", TEST_TENANT)
@@ -67,7 +69,7 @@ async def _seed() -> None:
     await conn.execute(
         """
         INSERT INTO tenant_settings (tenant_id, calendar_provider, encrypted_calendar_credentials)
-        VALUES ($1, 'google', $2)
+        VALUES ($1, 'google_calendar', $2)
         """,
         TEST_TENANT,
         encrypt(json.dumps(FAKE_CALENDAR_CREDS)),
@@ -80,6 +82,7 @@ async def _cleanup() -> None:
     conn = await asyncpg.connect(os.environ["DATABASE_URL"])
     await conn.execute("SELECT set_config('app.tenant_id', $1, false)", TEST_TENANT)
     await conn.execute("DELETE FROM appointments WHERE tenant_id = $1", TEST_TENANT)
+    await conn.execute("DELETE FROM usage_events WHERE tenant_id = $1", TEST_TENANT)
     await conn.execute("DELETE FROM leads WHERE tenant_id = $1", TEST_TENANT)
     await conn.execute("DELETE FROM contacts WHERE tenant_id = $1", TEST_TENANT)
     await conn.execute("DELETE FROM properties WHERE tenant_id = $1", TEST_TENANT)
@@ -119,6 +122,40 @@ def call_tool(client, name, args, caller_phone_number=None, lead_id=None):
     )
 
 
+CHICAGO = ZoneInfo("America/Chicago")
+
+
+def _availability_day() -> datetime:
+    """A weekday comfortably in the future, in the tenant's own zone.
+
+    check_calendar_slots applies the configured minimum-notice floor
+    (migration 019, 2h by default), so a hard-coded date empties the
+    search range the moment it falls into the past. The booking tests
+    below keep fixed dates on purpose: book_site_visit's re-check passes
+    min_notice_minutes=0, and their continuing to pass is the evidence
+    that override works.
+    """
+    day = datetime.now(CHICAGO).replace(hour=0, minute=0, second=0, microsecond=0) + timedelta(days=7)
+    while day.weekday() >= 5:
+        day += timedelta(days=1)
+    return day
+
+
+def _naive(day: datetime, hour: int, minute: int = 0) -> str:
+    """An input as a caller's words reach the tool: a wall-clock time with
+    no offset, which the tool interprets in the tenant's own zone. Most
+    of this module's tenant has no time_zone set and so runs in UTC --
+    an offset-qualified 14:00-06:00 would land at 20:00 for it, outside
+    any sane bookable window."""
+    return day.replace(hour=hour, minute=minute, tzinfo=None).isoformat()
+
+
+def _iso(day: datetime, hour: int, minute: int = 0) -> str:
+    """The same instant as the tenant's own zone renders it -- for
+    expectations, not inputs."""
+    return day.replace(hour=hour, minute=minute).isoformat()
+
+
 def _mock_calendar_build(busy_ranges=()):
     """Patches calendar_client.build so check_calendar_slots/book_site_visit
     exercise real slot-computation/locking/DB logic without a real Google
@@ -135,12 +172,65 @@ def _mock_calendar_build(busy_ranges=()):
 def test_check_calendar_slots_returns_open_slots(client):
     mock_service = _mock_calendar_build()
     with patch("calendar_client.build", return_value=mock_service):
-        resp = call_tool(client, "check_calendar_slots", {"earliest": "2026-09-08T09:00:00", "search_days": 1})
+        day = _availability_day()
+        resp = call_tool(
+            client, "check_calendar_slots", {"earliest": _naive(day, 9), "search_days": 1}
+        )
 
     assert resp.status_code == 200
     slots = resp.json()["result"]["available_slots"]
     assert len(slots) == 3
     assert all("start" in s and "end" in s for s in slots)
+
+
+def test_preferred_start_that_is_free_comes_back_available(client):
+    day = _availability_day()
+    mock_service = _mock_calendar_build()
+    with patch("calendar_client.build", return_value=mock_service):
+        resp = call_tool(
+            client, "check_calendar_slots", {"preferred_start": _naive(day, 14)}
+        )
+
+    assert resp.status_code == 200
+    result = resp.json()["result"]
+    assert result["requested"]["available"] is True
+    assert result["requested"]["reason"] is None
+    # Populated either way, so a caller ignoring `requested` still has
+    # something to offer out loud.
+    offered = datetime.fromisoformat(result["available_slots"][0]["start"])
+    assert (offered.hour, offered.minute) == (14, 0)
+
+
+def test_preferred_start_that_is_taken_comes_back_with_alternatives(client):
+    """The shape the agent needs: a reason it can say out loud, and
+    offers that are not the time it just declined."""
+    day = _availability_day()
+    mock_service = _mock_calendar_build(busy_ranges=[(_naive(day, 14), _naive(day, 15))])
+    with patch("calendar_client.build", return_value=mock_service):
+        resp = call_tool(
+            client, "check_calendar_slots", {"preferred_start": _naive(day, 14)}
+        )
+
+    assert resp.status_code == 200
+    result = resp.json()["result"]
+    assert result["requested"]["available"] is False
+    assert result["requested"]["reason"] == "already_booked"
+    offered = [datetime.fromisoformat(s["start"]) for s in result["available_slots"]]
+    assert offered, "a busy slot must still produce something to offer"
+    assert all(o != day.replace(hour=14, tzinfo=o.tzinfo) for o in offered)
+
+
+def test_preferred_start_outside_bookable_hours_is_not_reported_as_booked(client):
+    """'We close at five' and 'someone has it' are different sentences."""
+    day = _availability_day()
+    mock_service = _mock_calendar_build()
+    with patch("calendar_client.build", return_value=mock_service):
+        resp = call_tool(
+            client, "check_calendar_slots", {"preferred_start": _naive(day, 20)}
+        )
+
+    assert resp.status_code == 200
+    assert resp.json()["result"]["requested"]["reason"] == "outside_hours"
 
 
 def test_check_calendar_slots_requires_calendar_configured(client):
@@ -176,8 +266,97 @@ def test_book_site_visit_creates_appointment_and_sends_sms(client, property_id):
     mock_twilio_client.messages.create.assert_called_once()
 
     # events().insert() was actually called with our slot's times.
+    # book_site_visit normalizes both ends through client.normalize_datetime(),
+    # so Google receives the same wall-clock time with an explicit UTC offset
+    # (RFC3339, which is what the API expects) rather than the bare naive
+    # string that went in -- hence startswith rather than equality.
     _, kwargs = mock_service.events().insert.call_args
-    assert kwargs["body"]["start"]["dateTime"] == slot_start
+    assert kwargs["body"]["start"]["dateTime"].startswith(slot_start)
+
+
+def test_booking_uses_tenant_calendar_and_sms_settings(client, property_id):
+    async def set_tenant_settings(time_zone, start_hour, end_hour, sender):
+        conn = await asyncpg.connect(os.environ["DATABASE_URL"])
+        try:
+            await conn.execute("SELECT set_config('app.tenant_id', $1, false)", TEST_TENANT)
+            await conn.execute(
+                """
+                UPDATE tenant_settings
+                SET time_zone = $2,
+                    business_hours_start_hour = $3,
+                    business_hours_end_hour = $4,
+                    sms_sender_number = $5
+                WHERE tenant_id = $1
+                """,
+                TEST_TENANT,
+                time_zone,
+                start_hour,
+                end_hour,
+                sender,
+            )
+        finally:
+            await conn.close()
+
+    asyncio.run(set_tenant_settings("America/Chicago", 9, 17, "+15125550999"))
+    try:
+        availability_service = _mock_calendar_build()
+        with patch("calendar_client.build", return_value=availability_service):
+            day = _availability_day()
+            availability = call_tool(
+                client,
+                "check_calendar_slots",
+                {"earliest": _naive(day, 8, 30), "search_days": 1},
+            )
+        assert availability.status_code == 200
+        available_slot = availability.json()["result"]["available_slots"][0]["start"]
+        # The naive input comes back with the tenant's own offset applied,
+        # and rolled forward to the configured 9am open.
+        assert available_slot == _iso(day, 9)
+        _, freebusy_kwargs = availability_service.freebusy().query.call_args
+        # Widened by the default 30-minute travel buffer: an event ending
+        # just before 08:30 still eats into the first bookable slot.
+        assert freebusy_kwargs["body"]["timeMin"] == _iso(day, 8)
+
+        booking_service = _mock_calendar_build()
+        with patch("calendar_client.build", return_value=booking_service), patch(
+            "sms_dispatch.Client"
+        ) as twilio_client_class:
+            twilio_client = MagicMock()
+            twilio_client.messages.create.return_value = MagicMock(sid="SM_tenant_settings")
+            twilio_client_class.return_value = twilio_client
+            booking = call_tool(
+                client,
+                "book_site_visit",
+                {
+                    "property_id": property_id,
+                    "slot_start": "2026-09-09T10:00:00",
+                    "slot_end": "2026-09-09T10:30:00",
+                },
+                caller_phone_number="+15125550202",
+            )
+
+        assert booking.status_code == 200
+        twilio_client.messages.create.assert_called_once()
+        assert twilio_client.messages.create.call_args.kwargs["from_"] == "+15125550999"
+
+        async def count_sms_usage():
+            conn = await asyncpg.connect(os.environ["DATABASE_URL"])
+            try:
+                await conn.execute("SELECT set_config('app.tenant_id', $1, false)", TEST_TENANT)
+                return await conn.fetchval(
+                    """
+                    SELECT count(*) FROM usage_events
+                    WHERE tenant_id = $1 AND event_type = 'sms'
+                      AND source_id = 'SM_tenant_settings'
+                    """,
+                    TEST_TENANT,
+                )
+            finally:
+                await conn.close()
+
+        assert asyncio.run(count_sms_usage()) == 1
+    finally:
+        asyncio.run(set_tenant_settings(None, None, None, None))
 
 
 def test_book_site_visit_requires_caller_phone_number(client, property_id):

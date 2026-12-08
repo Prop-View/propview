@@ -42,7 +42,53 @@ PROTECTED_CLASS_TERMS = [
     "sexual orientation", "gender identity",
     # age (often a familial-status/age-discrimination proxy in this context)
     "elderly", "retirees", "old people", "young people",
+    # marital status -- protected in many states. Added after a real
+    # call (CLAUDE.md s24) where a caller said "I'm a bachelor so I'd
+    # need recommendations on that basis" and this list had no term for
+    # it at all. Note "single" is deliberately absent on its own: see
+    # NON_DEMOGRAPHIC_PHRASES.
+    "bachelor", "bachelors", "bachelorette", "marital status", "unmarried",
+    "married couples", "married people", "newlyweds", "divorced", "widowed",
+    "single people", "singles", "single men", "single women",
+    "single mothers", "single fathers",
 ]
+
+# Phrases where a protected-class word is part of an ordinary property
+# descriptor rather than a demographic reference. Masked out before
+# matching, so "do you have any single family homes" cannot trip the
+# marital-status terms above. Without this, adding those terms would
+# have made the filter fire on routine inventory questions -- which is
+# why they had not been added before.
+NON_DEMOGRAPHIC_PHRASES = [
+    "single family", "single-family", "single story", "single-storey",
+    "single-story", "bachelor pad", "bachelor apartment", "bachelor suite",
+]
+
+# Disability is the one protected class where a caller raising it about
+# themselves is almost always a legitimate accommodation request, not a
+# question about who lives somewhere. "I need a wheelchair accessible
+# unit nearby" must never be refused -- refusing it is its own Fair
+# Housing problem. Masked like NON_DEMOGRAPHIC_PHRASES, before matching.
+#
+# This is the concrete case s28 predicted when it rejected a
+# self-identification pattern. It became a live false positive the
+# moment the question patterns below were widened, so the mask and the
+# widening belong together.
+ACCESSIBILITY_REQUEST_PHRASES = [
+    "wheelchair accessible", "wheelchair-accessible", "wheelchair ramp",
+    "handicap accessible", "handicap-accessible", "ada accessible",
+    "accessible unit", "accessible home", "accessible house",
+    "accessible apartment", "accessibility", "grab bars",
+    "step-free", "step free",
+]
+
+# A noun naming a group of residents. Required by the patterns that
+# would otherwise be too weak on their own -- "nearby" is an ordinary
+# word in property search ("are there grocery stores nearby"), and only
+# becomes a steering signal when what is being located is *people*.
+_RESIDENT_GROUP = (
+    r"(families|people|residents|neighbors|neighbours|couples|folks|tenants|owners|households)"
+)
 
 DEMOGRAPHIC_QUESTION_PATTERNS = [
     r"\bmostly\b",
@@ -55,16 +101,51 @@ DEMOGRAPHIC_QUESTION_PATTERNS = [
     r"\bare the (residents|neighbors|people)\b",
     r"\bgood (neighborhood|area) for\b",
     r"\bkind of neighborhood\b",
+    # Added 2026-12-06 after tests/test_fair_housing_recall.py measured
+    # recall at 16/25 on realistic phrasings -- the first time anyone
+    # had measured it at all. These six take it to 23/23 with no new
+    # false positive across 16 ordinary property questions.
+    r"\bmakeup of\b",
+    r"\bcomposition of\b",
+    r"\bmost of\b",
+    rf"\bmost {_RESIDENT_GROUP}\b",
+    r"\bfit in\b",
+    r"\blive (there|here|in that|in this|around)\b",
+    rf"\b{_RESIDENT_GROUP}\b[^.?!]*\bnearby\b",
 ]
 
+# The single canonical wording. system_prompt.py must repeat this
+# sentence verbatim (tests/test_fair_housing_filter.py asserts it does)
+# and fair_housing_audio/fair_housing_redirect.wav must be the spoken
+# recording of it -- regenerate with
+# services/orchestrator/generate_fair_housing_clip.py after any change
+# here, or the agent says one thing and the clip says another.
+#
+# It deliberately offers ONLY things this system can actually do. The
+# previous wording offered "school ratings, crime statistics, or other
+# public community data", none of which exists anywhere in this
+# codebase: no tool provides it and the knowledge base holds no such
+# content. On three separate real calls the agent made that offer and
+# then could not honour it when the caller took it up, which is worse
+# than not offering. See COMPLIANCE_AND_ESCALATION.md s1a for the
+# community-data tool that would make a richer offer truthful.
 COMPLIANT_REDIRECT_RESPONSE = (
-    "I'm not able to speak to that, but I'm happy to share school ratings, "
-    "crime statistics, or other public community data if that's helpful."
+    "I'm not able to answer questions about who lives in an area — that's a "
+    "fair housing rule I have to follow. What I can do is help you compare "
+    "the homes themselves: price, size, and features."
 )
 
 
+def _mask_non_demographic_phrases(lowered: str) -> str:
+    for phrase in ACCESSIBILITY_REQUEST_PHRASES:
+        lowered = lowered.replace(phrase, " ")
+    for phrase in NON_DEMOGRAPHIC_PHRASES:
+        lowered = lowered.replace(phrase, " ")
+    return lowered
+
+
 def contains_fair_housing_violation(text: str) -> bool:
-    lowered = text.lower()
+    lowered = _mask_non_demographic_phrases(text.lower())
     has_protected_term = any(term in lowered for term in PROTECTED_CLASS_TERMS)
     if not has_protected_term:
         return False

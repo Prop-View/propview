@@ -131,18 +131,162 @@ tracked alongside `_agent_speaking` for this).
 
 Clips are pre-recorded (`filler_audio/*.wav`, 24kHz mono PCM16, matching
 `GEMINI_OUTPUT_RATE_HZ` — no resampling needed), not generated live: TTS
-on the fly would itself take real time, defeating the purpose. **Known
-limitation**: the filler voice (macOS `say`, en-US) is audibly a
-different speaker from Gemini's own TTS voice — acceptable for masking a
-~1s DB query, but a production system would want these generated via the
-same voice/engine Gemini uses instead.
+on the fly would itself take real time, defeating the purpose.
+
+### Two clip sets
+
+Filename prefix selects the set, because the two are played at different
+moments and must say different things:
+
+| Prefix | Played when | Delay | May say |
+|---|---|---|---|
+| `tool_` | a tool call is running long | `DEFAULT_FILLER_DELAY_SECONDS` (0.5s) | "let me check that" — the turn has already begun, so committing to an action is honest |
+| `ack_` | Gemini has not started responding **at all** | `DEFAULT_ACK_DELAY_SECONDS` (1.2s) | only "mm-hmm" / "okay" — nothing is known yet about the answer, or even whether a tool is involved, so anything promising an action could turn out to be a lie |
+
+The `ack_` set closes a gap the tool filler never covered. `tool_` audio
+only ever masks latency *inside* a turn the agent has already started
+speaking; the silences a caller actually notices come before that, in
+Gemini's own time-to-first-audio — measured on real calls at 594ms at
+best and 8.8s at worst (see §18 of the repo root's working notes). To a
+caller, several seconds of nothing is indistinguishable from a dropped
+call, and they start talking over the answer when it finally arrives.
+
+`_start_ack_filler` arms on the **VAP sidecar's speech-offset event**.
+It used to arm on the caller's `finished` transcript marker, on the
+reasoning that it was the signal that already existed and the Fair
+Housing filter already trusted it. The 2026-12-05 Tier 4 call proved
+that marker **is never sent on `gemini-3.8-live`**, so neither the ack
+filler nor the Fair Housing check had ever run once. The local detector
+is both the signal that genuinely exists and the faster one — no server
+round trip. It is disarmed by the first real audio frame, by
+a tool call taking over with its own set, by barge-in (reactive or
+predictive), or by Fair Housing enforcement — so a fast turn plays
+nothing at all, and only one filler is ever armed on the AudioSource.
+
+### Regenerating the clips
+
+`generate_filler_clips.py` produces both sets in the call's own prebuilt
+Gemini voice via a one-shot `send_text()` turn per phrase:
+
+```bash
+cd services/orchestrator
+python generate_filler_clips.py            # uses $GEMINI_VOICE_NAME
+python generate_filler_clips.py --kind ack
+```
+
+Re-run it whenever `GEMINI_VOICE_NAME` changes. It refuses to run against
+Gemini's unnamed default voice, so the clips provably match the call.
+
+The voice match used to be a documented non-issue — the original clips
+were macOS `say`, audibly a different speaker, which was tolerable for
+masking a ~1s DB query mid-turn. It stops being tolerable for `ack_`:
+a stranger's voice answering you, then the real agent taking over, is
+worse than the silence it replaced.
 
 **Verified live** 2026-09-04 (`tests/test_vocal_filler_live.py`) against
 a real LiveKit server: a fake tool call sleeping 1.5s produced real
 filler audio frames on the caller's subscribed track (150 received,
 `filler_played: true` in the structured log), cut off once the fake tool
-result resolved. `tests/test_vocal_filler.py` covers the
-play/no-play/cancel logic in isolation with fakes (3/3 passing).
+result resolved. That run predates the `ack_` set, which has **not** yet
+been exercised against a real call.
+
+**Regenerated 2026-12-01** in `Charon` against `gemini-3.8-live`, all 8
+clips. Contents verified by transcribing each WAV back: 7/8 matched the
+intended phrase exactly. `ack_2.wav` ("Okay.", 0.40s) transcribed as
+"It's entirely made up" — treated as a transcriber hallucination on
+sub-second audio rather than a bad clip, since five words cannot fit in
+0.40s, but it is the one clip to spot-check by ear.
+
+`tests/test_vocal_filler.py` (8/8) covers play/no-play/cancel and the
+two-set loading; `tests/test_ack_filler.py` (6/6) covers the ack's
+arm/disarm lifecycle on the orchestrator.
+
+## Opening the call, and not chopping the lead-in (2026-12-03)
+
+Two defects heard on the Tier 3 WebRTC call of 2026-12-03, both fixed.
+Neither was a model problem; both were ours.
+
+**The agent never spoke first.** Gemini Live generates audio only in
+response to input, and a connected SIP leg is not input — so nothing in
+the session made the agent open the call. The caller heard silence until
+they said something, which on a phone reads as a dead line. The greeting
+had *always* been configured (`tenant_settings.greeting` →
+`build_system_prompt(..., greeting=...)`), it just never had a turn to
+land in.
+
+Fixed by sending one short text turn (`GREETING_KICKOFF_TEXT`) the
+moment the caller's audio track is subscribed. Three points worth
+keeping:
+
+- It is hooked to **track subscription, not `start()`** — that is the
+  earliest moment somebody is provably on the line *and* able to hear a
+  reply, and it covers both entrypoints without special-casing either.
+  A real SIP caller is already in the room when the job is dispatched,
+  so the start-up scan fires it immediately; a Tier 3 browser
+  participant joins later and arrives via `track_subscribed`.
+- It carries **no greeting wording of its own**. The system prompt
+  already owns both the agency greeting and the TCPA AI disclosure;
+  duplicating either here would let the two drift.
+- It is **best-effort**. A session with no `send_text()` (the cascaded
+  fallback has none) or a send that raises logs and moves on — the
+  caller just speaks first, exactly as before. Never fail a call over a
+  greeting.
+
+Disable per call with `CallOrchestrator(greet_on_connect=False)`.
+
+**The sentence before a tool result was cut off mid-word.** Heard as
+*"let me pull up the details for that home—"* then straight into the
+tool's answer. `_handle_tool_call`'s `finally` block called
+`clear_queue()` unconditionally, to trim filler audio so it could not
+run into Gemini's real response. But `clear_queue()` is
+indiscriminate — it drops **everything** still pending, and on a fast
+tool call (the common case: a DB query comfortably beats the 0.5s filler
+threshold) no filler ever reached the queue, so the only thing it had to
+drop was Gemini's own lead-in.
+
+Fixed by gating the clear on `filler.played`. That flag now flips only
+once a frame has actually been **accepted** by the `AudioSource`, not
+merely when the delay timer fired — `capture_frame` back-pressures, so
+"the timer went off" and "our audio is in the queue" are genuinely
+different moments when the agent was already speaking.
+
+`tests/test_call_opening.py` (8/8) covers both: greet-once, disabled,
+no-`send_text`, failing-send; and clear-queue on/off for fast, slow and
+failing tool calls.
+
+## Backchannel cues (2026-12-03)
+
+The short "mm-hmm" a human listener makes *while* the other person is
+still talking. Without it the agent is perfectly, unnervingly silent
+through a long caller turn, and callers start checking whether the line
+is still up.
+
+Reuses the `ack_*` clips and `VocalFillerPlayer`, with two additions:
+`gain` (cues play at 45%, tucked *under* the caller -- at full volume a
+cue reads as the agent trying to take the turn) and `should_play`, a
+predicate re-checked **after** the delay rather than before it.
+
+Keyed off VAD speech **onset**, not the transcript's `finished` marker
+the ack filler uses: a listening cue has to land during the caller's
+sentence, and `finished` by definition only arrives once it is over. It
+arms on `speech_started`, and plays only if the caller is still going
+`DEFAULT_BACKCHANNEL_DELAY_SECONDS` (4.0s) later -- so short answers
+stay silent. At most one cue per utterance. Disarmed by `speech_ended`,
+by the caller's VAD speech-offset event (the ack filler owns the gap
+from there), by the agent starting to speak, and by Fair Housing enforcement.
+`backchannel_delay_seconds=None` disables it.
+
+**Needs a real call to judge, and one risk is worth watching**: on a SIP
+leg with imperfect echo cancellation the caller's line can feed our own
+cue back into their mic. The debounce added to the VAD the same day
+(200ms minimum speech, see `../vap-sidecar/README.md`) covers blips
+shorter than that, but an `ack_*` clip is longer -- so if false barge-ins
+reappear specifically *after* a cue plays, this is the first suspect.
+Not observed yet; stated because the mechanism is real, not because it
+has happened.
+
+`tests/test_backchannel.py` (9/9) covers arm/suppress/replace/disable and
+that gain scaling cannot wrap a clipped sample into a click.
 
 ## Fair Housing enforcement (PROP-505)
 
@@ -154,14 +298,40 @@ Gemini audio for that turn, and plays the bundled
 The playback is tracked, cancelled by barge-in/shutdown, and recorded in
 the persisted call transcript after successful playback. Focused fake
 audio tests cover detection boundaries, playback, suppression, and
-interruption. The clip uses the local macOS `say` voice and may sound
-different from Gemini's selected voice.
+interruption.
+
+### Regenerating the clip — `generate_fair_housing_clip.py`
+
+The clip was originally recorded with the local macOS `say` voice, and
+measured **176 Hz** against Kore's 205-233 Hz in the committed `tool_*`
+clips. Enforcing would have cut the agent off mid-sentence and answered
+in a different speaker's voice, at the most sensitive moment in the
+call. Its wording was also a third independent copy of a sentence that
+lives in `fair_housing_filter.py` and `system_prompt.py`.
+
+`generate_fair_housing_clip.py` renders it in the call's own prebuilt
+Gemini voice, taking the text from `COMPLIANT_REDIRECT_RESPONSE` rather
+than restating it, and refuses to run against Gemini's unnamed default
+voice. Re-run it whenever `GEMINI_VOICE_NAME` changes or that constant
+is edited.
+
+It checks two things per render and retries on either:
+
+- **Pitch**, against the median of the `tool_*` clips, the same
+  reference `generate_filler_clips.py` uses for acks.
+- **Wording**, by transcribing the rendered audio back and comparing it
+  to the script. This is not belt-and-braces: the first real render
+  passed the pitch check while saying *"That's a fair housing rule I
+  have to follow."* **twice**. A clip that plays in place of the
+  agent's own speech has to be checked for what it actually says, and
+  a one-off listen does not scale to every voice change. The
+  transcription step is best-effort — a 503 from the transcribe model
+  skips the check with a warning rather than blocking regeneration.
 
 **Not verified with live caller audio**: enforcement depends on the
-input `TranscriptChunk.finished` signal. The text-driven harness does
-not exercise caller audio transcription; verify that boundary with a
-real mic/SIP call before relying on the deterministic layer as complete.
-See `../compliance/COMPLIANCE_AND_ESCALATION.md`.
+caller-side utterance boundary, and `FAIR_HOUSING_ENFORCE` is off by
+default while the filter runs in shadow mode. See
+`../compliance/COMPLIANCE_AND_ESCALATION.md`.
 
 **Unit-verified 2026-11-13**: 6 fake-audio tests cover finish gating,
 redirect playback/persistence, suppression until turn end, and
@@ -265,14 +435,22 @@ prototyping. Something has to explicitly request this agent for a room —
 for real inbound SIP calls, that's `../../infra/livekit/dispatch-rule.json`'s
 `roomConfig.agents` entry, which must name the exact same agent name.
 
-**Per-tenant resolution, not a fixed env var**: a dispatch job carries a
-freeform metadata string (`ctx.job.metadata`, set by whichever dispatch
-rule routed the call here), read as JSON and expected to carry
-`{"tenant_id": "..."}`. A real multi-tenant deployment needs one dispatch
-rule per tenant, each carrying that tenant's own id — see
-`../../infra/livekit/README.md`. Falls back to `TENANT_ID`'s default
-(`"default"`) if metadata is missing or isn't valid JSON, rather than
-crashing the job.
+**Per-tenant resolution uses the inbound dialed number**: after connecting
+to the room, the worker reads the SIP caller's `sip.trunkPhoneNumber`
+attribute and resolves that E.164 number through the restricted platform
+registry function. `worker.py` fails closed and ends the call if
+`DATABASE_URL`, the dialed number, or an active mapping is unavailable;
+it never falls back to `"default"`. `TENANT_ID` remains only for the
+manual local `main.py` entrypoint. A single shared LiveKit dispatch rule
+can serve multiple tenants; each DID is mapped through the Admin API's
+platform phone-number endpoint (see `../../docs/AGENCY_ONBOARDING.md`).
+
+At call start, `call_session.py` loads the tenant's voice, greeting,
+agency name, broker transfer number, and SMS sender from
+`tenant_settings`. Usage for the completed call and successfully sent
+pre-transfer SMS is added to the tenant-scoped `usage_events` ledger.
+Unset tenant settings can use the service `.env` values for local
+development.
 
 **API verified directly against the installed package, not assumed**:
 the current shape is `AgentServer` + `@server.rtc_session(agent_name=...)`
@@ -337,14 +515,13 @@ result.
 
 Auto-dispatch (`worker.py`) has no pytest suite — proving "does a job
 really get pushed to a running worker automatically" needs a live LiveKit
-server + a live worker process + a real dispatch request, not something
-a unit test fixture can fake meaningfully. Verified instead with a
-one-off script: start `livekit-server --dev`, start `worker.py dev`, have
-a synthetic caller join a room and call
-`lk.agent_dispatch.create_dispatch(CreateAgentDispatchRequest(agent_name="propview-agent", room=..., metadata=...))`,
-and confirm a participant auto-joins within 15s with the correct
-tenant_id showing up in the dispatched job's logs. See the Auto-dispatch
-section above for the full result.
+server + a live worker process + a real dispatch request. The earlier
+explicit-dispatch smoke test verified worker dispatch mechanics, but
+used job metadata for tenant selection and does **not** verify the
+Phase 2 dialed-number registry lookup. That lookup and fail-closed
+behavior remain unverified against a live SIP participant; the local
+environment also lacks the declared `livekit-agents` package for a
+worker runtime test.
 
 ## Definition of Done (from Sprint Plan)
 

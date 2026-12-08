@@ -27,12 +27,21 @@ import wave
 from pathlib import Path
 from typing import Awaitable, Callable, Protocol
 
+import asyncpg
 from google.genai import types as genai_types
 from livekit import api, rtc
 
 from conversation_context import ContextLine, ConversationContextStore
-from conversation_store import ToolInvocationRecord, save_conversation_data
-from gemini_live_client import AudioChunk, Interrupted, ToolCallRequest, TranscriptChunk, TurnComplete
+from conversation_store import ToolInvocationRecord, record_compliance_event, save_conversation_data
+from db import tenant_connection
+from gemini_live_client import (
+    AudioChunk,
+    Interrupted,
+    ToolCallRequest,
+    ToolResponse,
+    TranscriptChunk,
+    TurnComplete,
+)
 from human_transfer import transfer_to_broker
 from metrics import FALLBACK_SWITCHES, HUMAN_TRANSFERS, TOOL_CALLS, TOOL_LATENCY_SECONDS
 from pre_transfer_summary import build_pre_transfer_summary
@@ -40,16 +49,17 @@ from session_store import SessionStore
 from telemetry import CallTelemetry, log_event
 from tool_client import ToolRouterClient
 from transcript_store import save_interaction
-from vocal_filler import VocalFillerPlayer
+from vocal_filler import ACK_PREFIX, VocalFillerPlayer
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "vap-sidecar"))
 from vap_processor import SpeechActivityDetector  # noqa: E402
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "compliance"))
-from fair_housing_filter import COMPLIANT_REDIRECT_RESPONSE, check_fair_housing  # noqa: E402
+from fair_housing_filter import check_fair_housing  # noqa: E402
 
 sys.path.append(str(Path(__file__).resolve().parent.parent / "scheduling"))  # append, not insert(0) -- see tool-router/tools/_calendar_context.py
 from sms_dispatch import SmsDispatchError, send_sms  # noqa: E402
+from usage_metering import record_usage_event  # noqa: E402 -- also lives in services/scheduling
 
 sys.path.append(str(Path(__file__).resolve().parent.parent / "fallback-pipeline"))
 from health_monitor import HealthMonitor  # noqa: E402
@@ -81,6 +91,121 @@ TRANSFER_TO_HUMAN_TOOL = genai_types.FunctionDeclaration(
 )
 DEFAULT_FILLER_DELAY_SECONDS = 0.5  # plan's threshold for "tool calls expected to exceed 500ms"
 
+# How long to let a caller sit in total silence after they stop speaking
+# before playing a short acknowledgement. Deliberately looser than the
+# tool-call threshold above: this fires on *every* turn, so a value too
+# low makes the agent interject over its own fast replies. Measured
+# first-audio latency on gemini-3.8-live runs ~0.6s at best, so 1.2s only
+# triggers on turns that are genuinely slower than usual.
+DEFAULT_ACK_DELAY_SECONDS = 1.2
+
+# How long to wait after the caller stops speaking before treating their
+# utterance as complete.
+#
+# Measured from the VAD's speech-offset, but **restarted by every caller
+# transcript chunk that arrives after it**, so the wait self-tunes to
+# however far behind Gemini's input transcription is running rather than
+# assuming a fixed lag. On the 2026-12-06 call a fixed 0.6s was far too
+# short: caller rows were flushed roughly a full exchange late, so the
+# stored transcript reads as though the agent answered before it was
+# asked, and the Fair Housing check -- which runs at that same moment --
+# fired after Gemini had already replied.
+#
+# The delimiter used to be Gemini's own `finished` transcript marker.
+# That marker never arrives on gemini-3.8-live -- proven on the
+# 2026-12-05 Tier 4 call, where a whole conversation still persisted as
+# two rows (every caller utterance in one, every agent utterance in the
+# other) after a fix that made the client deliver the marker correctly
+# if it were ever sent. Three features keyed off it and so had never
+# once run: per-turn transcripts, the ack filler, and the Fair Housing
+# check.
+#
+# The local VAD's speech offset is the signal that actually exists. It
+# needs a settle window because transcription lags the audio: flushing
+# the instant speech stops would cut the tail of the utterance and
+# misattribute it to the next one. Cancelled if the caller resumes
+# within the window, which is what makes a mid-sentence breath not a
+# turn boundary.
+DEFAULT_UTTERANCE_SETTLE_SECONDS = 0.6
+
+# After a *predictive* barge-in, how long to keep dropping Gemini's audio
+# while waiting for Gemini to notice the interruption itself.
+#
+# clear_queue() only discards frames already handed to LiveKit. Gemini
+# keeps streaming the same turn until its own server-side VAD catches up,
+# and those frames went straight back into the queue we had just emptied
+# -- measured at 1450ms and 2200ms of agent speech continuing past the
+# caller's interruption on the 2026-12-06 call, which is exactly the
+# "it says a few more words" a caller hears.
+#
+# This is a backstop, not the usual exit. Suppression normally ends the
+# moment Gemini confirms (its own Interrupted event), the turn completes,
+# or -- the false-positive case -- the caller stops talking without
+# Gemini ever agreeing, which releases it within a few hundred ms. A
+# genuine barge-in means the caller keeps talking, so suppression lasts;
+# a cough or a stray noise releases almost immediately. That asymmetry is
+# what keeps a wrong prediction from muting a legitimate turn.
+DEFAULT_BARGE_IN_SUPPRESS_TIMEOUT_SECONDS = 3.0
+
+# Backchannel: the short "mm-hmm" a human listener makes *while* the
+# other person is still talking. Without it the agent is perfectly,
+# unnervingly silent through a long caller turn, and callers start asking
+# "hello? are you there?".
+#
+# It fires at most once per caller utterance, only after the caller has
+# been talking continuously for this long (a cue over a short question
+# would be an interruption, not encouragement), and it re-checks at
+# playback time that the agent has not meanwhile started speaking.
+#
+# Was 4.0s, which turned out to be far too conservative to ever fire: on
+# the 2026-12-05 call no cue played once, because ordinary conversational
+# turns ("I want to see a condo in a price range of 500k") run 2-3
+# seconds. 2.5s still sits above a short question while actually
+# reaching the long turns this exists for. Tune by ear, not by argument.
+DEFAULT_BACKCHANNEL_DELAY_SECONDS = 2.5
+# Tucked under the caller rather than level with them: at full volume a
+# cue reads as the agent trying to take the turn.
+BACKCHANNEL_GAIN = 0.45
+
+# Gemini Live only generates audio in response to input, and a connected
+# SIP leg is not input -- so with nothing sent, the agent sits silent
+# until the caller speaks first. On a phone call that reads as a dead
+# line: the caller says "hello?" into silence and only then gets greeted.
+# One short text turn, sent the moment the caller's audio track is
+# subscribed, starts the model's first turn. It deliberately carries no
+# wording of its own: the system prompt already owns both the agency
+# greeting and the TCPA AI disclosure, and duplicating either here would
+# let the two drift apart.
+GREETING_KICKOFF_TEXT = (
+    "[The caller has just connected and has not said anything yet. "
+    "Open the call now, in one short turn. Do not read this note aloud.]"
+)
+
+# Hold caller audio back for a moment after the greeting kickoff is sent.
+#
+# _start_forwarding_caller_audio used to send the kickoff and start
+# streaming caller audio in the same breath. Gemini runs its own VAD on
+# whatever we send it, and a freshly-connected leg is not silent --
+# comfort noise, codec warm-up, a click. When that reached Gemini before
+# its greeting turn was underway, Gemini flagged its *own* greeting as
+# interrupted (`content.interrupted`, straight from the server -- never
+# through our local VAD, so §23's debounce could not touch it) and the
+# turn was flushed mid-sentence.
+#
+# Measured across 13 real calls in `conversation_turns`: turn_index 0
+# came back interrupted on 4 of them. The decisive pair is `calendar-test`
+# and `calendar-test-001` -- same day, same code, same machine, same
+# browser client, one clean and one interrupted. Nothing differed but
+# timing, which is what a race looks like.
+#
+# The cost is stated plainly: a caller who starts talking inside this
+# window is not heard for its duration. That is the right trade only
+# because it is the *opening* window -- the caller has just connected and
+# nobody has said anything yet -- and because what it protects is the
+# TCPA AI disclosure, which is the one turn in the call that must not be
+# chopped. Set to 0.0 to restore the old behaviour exactly.
+DEFAULT_GREETING_AUDIO_HOLDOFF_SECONDS = 0.5
+
 
 def build_gemini_tools(remote_tools: list[genai_types.Tool]) -> list[genai_types.Tool]:
     """Merges the Tool Router's remote tool schemas with locally-dispatched
@@ -101,6 +226,11 @@ class GeminiSessionLike(Protocol):
     async def send_tool_response(self, call_id: str, name: str, response: dict) -> None: ...
     def receive_events(self): ...  # AsyncIterator[AudioChunk | TurnComplete | Interrupted | ToolCallRequest]
 
+    # send_tool_responses(list[ToolResponse]) is optional: only sessions
+    # that can emit a *batched* toolCall need it, and the cascaded
+    # fallback session emits no tool calls at all. _reply_to_tool_batch
+    # probes for it and degrades to one send_tool_response per call.
+
 
 class CallOrchestrator:
     """Bridges one LiveKit room's caller audio to a Gemini Live session."""
@@ -115,11 +245,19 @@ class CallOrchestrator:
         tenant_id: str = "default",
         vad_detector: SpeechActivityDetector | None = None,
         filler_delay_seconds: float = DEFAULT_FILLER_DELAY_SECONDS,
+        ack_delay_seconds: float = DEFAULT_ACK_DELAY_SECONDS,
         lk_api: api.LiveKitAPI | None = None,
         broker_phone_number: str | None = None,
+        sms_sender_number: str | None = None,
         health_monitor: HealthMonitor | None = None,
         fallback_session_factory: Callable[[], Awaitable[GeminiSessionLike]] | None = None,
         conversation_context: ConversationContextStore | None = None,
+        greet_on_connect: bool = True,
+        greeting_audio_holdoff_seconds: float = DEFAULT_GREETING_AUDIO_HOLDOFF_SECONDS,
+        backchannel_delay_seconds: float | None = DEFAULT_BACKCHANNEL_DELAY_SECONDS,
+        utterance_settle_seconds: float = DEFAULT_UTTERANCE_SETTLE_SECONDS,
+        barge_in_suppress_timeout_seconds: float = DEFAULT_BARGE_IN_SUPPRESS_TIMEOUT_SECONDS,
+        fair_housing_enforce: bool = False,
     ):
         self._room = room
         self._gemini = gemini_session
@@ -134,11 +272,13 @@ class CallOrchestrator:
         self._database_url = database_url
         self._tenant_id = tenant_id
         self._filler_delay_seconds = filler_delay_seconds
+        self._ack_delay_seconds = ack_delay_seconds
         # PROP-503/504: both None disables transfer entirely -- transfer_to_human_agent
         # replies with an error to Gemini rather than raising, so a call
         # without transfer configured still degrades gracefully.
         self._lk_api = lk_api
         self._broker_phone_number = broker_phone_number
+        self._sms_sender_number = sms_sender_number
         self._caller_identity: str | None = None
         self._last_lead_snapshot: dict | None = None
         # PROP-501/502: both None disables the cascaded fallback entirely --
@@ -172,6 +312,11 @@ class CallOrchestrator:
         # drops already-captured frames, it doesn't stop the filler's
         # capture loop from refilling the queue with the rest of the clip.
         self._active_filler: VocalFillerPlayer | None = None
+        # Set while an ack_* clip is bridging the silence between the
+        # caller finishing their sentence and Gemini starting to answer.
+        # Kept separate from _active_filler so the tool-call filler's own
+        # lifecycle (which owns that slot) stays exactly as it was.
+        self._ack_filler: VocalFillerPlayer | None = None
         self._fair_housing_response_task: asyncio.Task | None = None
         self._suppress_gemini_audio = False
         # PROP-402: who's calling, and which lead row this call has already
@@ -185,6 +330,39 @@ class CallOrchestrator:
         self._tool_invocations: list[ToolInvocationRecord] = []
         self._barge_in_count: int = 0
         self._call_transferred: bool = False
+        # Whether the agent opens the call rather than waiting to be
+        # spoken to. See GREETING_KICKOFF_TEXT.
+        self._greet_on_connect = greet_on_connect
+        self._greeting_sent = False
+        # Only applied on the track that actually triggers the greeting.
+        # See DEFAULT_GREETING_AUDIO_HOLDOFF_SECONDS.
+        self._greeting_audio_holdoff_seconds = greeting_audio_holdoff_seconds
+        # None disables backchannel cues entirely. See
+        # DEFAULT_BACKCHANNEL_DELAY_SECONDS.
+        self._backchannel_delay_seconds = backchannel_delay_seconds
+        self._backchannel: VocalFillerPlayer | None = None
+        # Responses accumulated for one batched `toolCall` message, held
+        # back until the batch is complete -- see _handle_tool_call_event.
+        self._pending_tool_responses: list[ToolResponse] = []
+        self._utterance_settle_seconds = utterance_settle_seconds
+        self._utterance_settle_task: asyncio.Task | None = None
+        # Set while a predictive barge-in is waiting on Gemini to agree.
+        # Distinct from _suppress_gemini_audio, which Fair Housing owns:
+        # that one survives until the turn completes, this one is released
+        # the moment the prediction is settled either way.
+        self._barge_in_suppress_timeout_seconds = barge_in_suppress_timeout_seconds
+        self._barge_in_pending = False
+        self._barge_in_timeout_task: asyncio.Task | None = None
+        # False between the VAD's speech-offset and its next onset. While
+        # it is False, late-arriving transcript text still belongs to the
+        # utterance that just ended.
+        self._caller_speech_open = False
+        self._caller_speech_ended_at: float | None = None
+        # Shadow mode by default: the deterministic Fair Housing filter
+        # has never run against real caller audio, because the signal it
+        # keyed off was never delivered. It logs its matches until a real
+        # call shows the match rate is right. See _complete_utterance.
+        self._fair_housing_enforce = fair_housing_enforce
 
     async def start(self) -> None:
         self._telemetry.start()
@@ -229,7 +407,49 @@ class CallOrchestrator:
         self._telemetry.record_track_subscribed(participant.identity)
         self._caller_identity = participant.identity  # needed for PROP-503's transfer_sip_participant call
         self._capture_caller_phone_number(participant)
-        self._tasks.append(asyncio.create_task(self._forward_caller_audio_to_gemini(track)))
+        greeted = self._maybe_greet_caller()
+        # Only the track that triggered the greeting waits. A second track
+        # arriving later is not racing anything.
+        holdoff = self._greeting_audio_holdoff_seconds if greeted else 0.0
+        self._tasks.append(asyncio.create_task(self._forward_caller_audio_to_gemini(track, holdoff)))
+
+    def _maybe_greet_caller(self) -> bool:
+        """Make the agent speak first.
+
+        Hooked to the caller's audio track rather than to `start()`,
+        because that is the earliest moment we know somebody is actually
+        on the line *and* able to hear a reply. It covers both
+        entrypoints without special-casing either: on a real SIP call the
+        caller is already in the room when the job is dispatched, so the
+        start-up scan fires this immediately; a browser participant
+        (Tier 3) joins later and arrives via `track_subscribed`.
+
+        Fires at most once per call -- a caller who publishes a second
+        audio track must not be greeted twice.
+
+        Returns whether a kickoff was actually scheduled, so the caller
+        knows whether this track's audio needs holding back (see
+        DEFAULT_GREETING_AUDIO_HOLDOFF_SECONDS).
+        """
+        if not self._greet_on_connect or self._greeting_sent:
+            return False
+        send_text = getattr(self._gemini, "send_text", None)
+        if send_text is None:
+            # The cascaded fallback session has no text-turn affordance.
+            # Opening the call is worth having, not worth failing over.
+            logger.info("Session exposes no send_text() -- skipping the connect greeting")
+            return False
+        self._greeting_sent = True
+        self._tasks.append(asyncio.create_task(self._send_greeting_kickoff(send_text)))
+        return True
+
+    async def _send_greeting_kickoff(self, send_text) -> None:
+        try:
+            await send_text(GREETING_KICKOFF_TEXT)
+            logger.info("Sent connect greeting kickoff -- agent opens the call")
+        except Exception as exc:  # noqa: BLE001 -- never lose a call over a greeting
+            logger.exception("Connect greeting failed; the caller will have to speak first")
+            self._telemetry.record_error("greeting_kickoff", exc)
 
     def _capture_caller_phone_number(self, participant) -> None:
         # LiveKit's SIP bridge sets "sip.phoneNumber" on the SIP
@@ -244,7 +464,13 @@ class CallOrchestrator:
         phone_number = getattr(participant, "attributes", {}).get("sip.phoneNumber")
         self._caller_phone_number = phone_number or f"unknown-{self._room.name}"
 
-    async def _forward_caller_audio_to_gemini(self, track: rtc.Track) -> None:
+    async def _forward_caller_audio_to_gemini(self, track: rtc.Track, holdoff_seconds: float = 0.0) -> None:
+        if holdoff_seconds > 0:
+            # Deliberately before the stream is opened, so these frames are
+            # never delivered to us at all -- there is nothing to decide
+            # whether to drop, and the local VAD never sees them either.
+            logger.info("Holding caller audio %.2fs so the greeting is not interrupted", holdoff_seconds)
+            await asyncio.sleep(holdoff_seconds)
         stream = rtc.AudioStream.from_track(track=track, sample_rate=GEMINI_INPUT_RATE_HZ, num_channels=1)
         try:
             async for event in stream:
@@ -252,7 +478,11 @@ class CallOrchestrator:
                 if self._vad is not None:
                     for speech_event in self._vad.process(pcm16_bytes):
                         if speech_event.kind == "speech_started":
-                            self._handle_predictive_speech_start()
+                            self._on_caller_speech_started()
+                            self._start_backchannel()
+                        else:
+                            self._stop_backchannel()
+                            self._on_caller_speech_ended()
                 await self._send_audio_with_fallback(pcm16_bytes)
         except asyncio.CancelledError:
             raise
@@ -328,8 +558,15 @@ class CallOrchestrator:
     async def _run_forward_gemini_audio_to_room(self) -> None:
         async for event in self._gemini.receive_events():
             if isinstance(event, AudioChunk):
-                if self._suppress_gemini_audio:
+                if self._suppress_gemini_audio or self._barge_in_pending:
+                    # Dropped, not buffered: these frames belong to a turn
+                    # the caller has already talked over. Letting them
+                    # through is what refilled the queue clear_queue() had
+                    # just emptied.
                     continue
+                # Gemini is speaking for real now -- the ack was only ever
+                # a bridge across the silence before this moment.
+                self._stop_ack_filler()
                 latency_ms = self._telemetry.record_response_audio()
                 if self._health_monitor is not None:
                     self._health_monitor.record_response_latency(latency_ms)
@@ -345,6 +582,8 @@ class CallOrchestrator:
                 await self._publish_source.capture_frame(frame)
             elif isinstance(event, TurnComplete):
                 logger.debug("Gemini turn complete")
+                self._end_barge_in_suppression("turn_complete")
+                self._complete_utterance("agent")
                 self._suppress_gemini_audio = False
                 if self._fair_housing_response_task is None or self._fair_housing_response_task.done():
                     self._agent_speaking = False
@@ -359,15 +598,21 @@ class CallOrchestrator:
                 logger.info("Gemini turn interrupted (barge-in) -- clearing playout queue")
                 self._telemetry.record_interrupted(source="gemini")
                 self._barge_in_count += 1
+                self._end_barge_in_suppression("confirmed_by_gemini")
                 self._agent_speaking = False
                 self._suppress_gemini_audio = False
                 self._cancel_fair_housing_response()
                 self._publish_source.clear_queue()
                 self._flush_transcript_buffer("agent", interrupted=True)
+                self._stop_ack_filler()
                 if self._active_filler is not None:
                     self._tasks.append(asyncio.create_task(self._active_filler.stop()))
             elif isinstance(event, ToolCallRequest):
-                await self._handle_tool_call(event)
+                # The tool_* set is the correct filler for this wait, and
+                # _handle_tool_call starts it -- drop the generic ack so
+                # the two can never overlap on the same AudioSource.
+                self._stop_ack_filler()
+                await self._handle_tool_call_event(event)
             elif isinstance(event, TranscriptChunk):
                 self._record_transcript_chunk(event)
 
@@ -378,12 +623,17 @@ class CallOrchestrator:
         (reactive) Interrupted event, which only arrives after Gemini has
         itself processed enough caller audio to recognize the interruption.
         This is what gets barge-in under the plan's 80ms target."""
+        # Unconditional and ahead of the early return below: a caller who
+        # keeps talking past their own transcript's `finished` marker must
+        # kill a pending ack, and that case does not set _agent_speaking.
+        self._stop_ack_filler()
         if not self._agent_speaking:
             return  # caller speaking during their own turn, not an interruption
         logger.info("VAP predicted caller speech onset during agent playback -- clearing playout queue")
         self._telemetry.record_interrupted(source="vap_predictive")
         self._barge_in_count += 1
         self._agent_speaking = False
+        self._begin_barge_in_suppression()
         self._cancel_fair_housing_response()
         self._publish_source.clear_queue()
         self._flush_transcript_buffer("agent", interrupted=True)
@@ -396,19 +646,282 @@ class CallOrchestrator:
             # the tool call itself resolves, so this is safe to call twice.
             self._tasks.append(asyncio.create_task(self._active_filler.stop()))
 
+    def _begin_barge_in_suppression(self) -> None:
+        """Hold back Gemini's audio until the predicted interruption is
+        settled. See DEFAULT_BARGE_IN_SUPPRESS_TIMEOUT_SECONDS."""
+        self._barge_in_pending = True
+        if self._barge_in_timeout_task is not None:
+            self._barge_in_timeout_task.cancel()
+        # Deliberately NOT in self._tasks: that list is in-flight work
+        # aclose() awaits, and a 3-second timer would hold the teardown
+        # open for its full duration. Cancelled explicitly instead, both
+        # here and in aclose().
+        self._barge_in_timeout_task = asyncio.create_task(self._expire_barge_in_suppression())
+
+    async def _expire_barge_in_suppression(self) -> None:
+        try:
+            await asyncio.sleep(self._barge_in_suppress_timeout_seconds)
+        except asyncio.CancelledError:
+            return
+        # Gemini never agreed and the caller never stopped. Rather than
+        # mute the rest of the turn outright, let the audio through again
+        # -- the caller hears the turn resume mid-sentence, which is the
+        # behaviour before this existed, and strictly better than silence.
+        self._end_barge_in_suppression("timeout")
+
+    def _end_barge_in_suppression(self, reason: str) -> None:
+        """Idempotent -- several outcomes race for the same prediction."""
+        if self._barge_in_timeout_task is not None:
+            self._barge_in_timeout_task.cancel()
+            self._barge_in_timeout_task = None
+        if not self._barge_in_pending:
+            return
+        self._barge_in_pending = False
+        logger.info("Barge-in suppression released (%s)", reason)
+        log_event(
+            "barge_in_suppression_released",
+            self._room.name,
+            payload={"reason": reason},
+        )
+
+    def _start_backchannel(self) -> None:
+        """Arm a listening cue for a caller who has settled into a long
+        turn. Nothing plays unless they are still going after the delay,
+        so short answers stay silent.
+
+        Keyed off VAD speech onset rather than the transcript's `finished`
+        marker (which the ack filler uses) because this must land *during*
+        the caller's sentence, and the transcript marker by definition
+        only arrives once it is over.
+        """
+        if self._backchannel_delay_seconds is None or self._publish_source is None:
+            return
+        self._stop_backchannel()
+        cue = VocalFillerPlayer(
+            self._publish_source,
+            delay_seconds=self._backchannel_delay_seconds,
+            prefix=ACK_PREFIX,
+            gain=BACKCHANNEL_GAIN,
+            # The agent taking its turn during the wait turns a cue into
+            # an interruption of the agent's own speech.
+            should_play=lambda: not self._agent_speaking and not self._suppress_gemini_audio,
+        )
+        cue.start()
+        self._backchannel = cue
+
+    def _stop_backchannel(self) -> None:
+        cue = self._backchannel
+        if cue is None:
+            return
+        self._backchannel = None
+        self._tasks.append(asyncio.create_task(cue.stop()))
+
     def _record_transcript_chunk(self, chunk: TranscriptChunk) -> None:
         # Transcription streams incrementally and "is independent to the
         # model turn" (Gemini's own docs) -- keep appending to a per-speaker
         # buffer, and flush it as one labeled line once `finished` marks
         # that utterance complete.
         self._transcript_buffer[chunk.speaker] += chunk.text
+        if (
+            chunk.speaker == "caller"
+            and chunk.text
+            and not self._caller_speech_open
+            # Only once a speech-offset has actually closed an utterance.
+            # Without a VAD there is no offset, and the `finished` marker
+            # below stays the only delimiter -- same behaviour as before.
+            and self._caller_speech_ended_at is not None
+        ):
+            # Text for an utterance the VAD already closed. Gemini's input
+            # transcription runs behind its audio, so this is the normal
+            # path, not an edge case -- hold the close open until it stops
+            # arriving.
+            self._restart_utterance_settle()
         if chunk.finished:
-            completed_text = self._transcript_buffer[chunk.speaker]
-            self._flush_transcript_buffer(chunk.speaker)
+            # Kept for the day Gemini starts sending this again, and for
+            # any other session type that does. It is not relied on: see
+            # DEFAULT_UTTERANCE_SETTLE_SECONDS.
             if chunk.speaker == "caller":
-                redirect = check_fair_housing(completed_text)
-                if redirect is not None:
-                    self._start_fair_housing_response(redirect)
+                self._stop_backchannel()
+                self._cancel_utterance_settle()
+            self._complete_utterance(chunk.speaker)
+
+    def _on_caller_speech_started(self) -> None:
+        """The caller began speaking.
+
+        If the previous utterance was already closed by a speech-offset
+        and its text has since arrived, flush it now -- otherwise this
+        new speech appends to the same buffer and two turns merge into
+        one row.
+
+        The cost, stated plainly: a caller who pauses long enough
+        mid-sentence for the VAD to call it an offset now gets two rows
+        where they used to get one. That is a worse transcript than a
+        merge in isolation, but far better than the alternative this
+        replaces, where every caller row landed an exchange late and the
+        compliance check fired after Gemini had already answered.
+        """
+        if not self._caller_speech_open and self._transcript_buffer["caller"]:
+            self._complete_utterance("caller")
+        self._caller_speech_open = True
+        self._cancel_utterance_settle()
+        self._handle_predictive_speech_start()
+
+    def _on_caller_speech_ended(self) -> None:
+        """The local VAD says the caller stopped. Arm the acknowledgement
+        now -- it needs no text -- but give the transcript a moment to
+        catch up before closing the utterance."""
+        # The caller stopped and Gemini never agreed this was a barge-in,
+        # so the prediction was most likely a cough, a stray noise, or a
+        # backchannel of their own. Release immediately rather than
+        # holding the agent silent for the full timeout: a real barge-in
+        # keeps talking and so keeps its suppression.
+        self._end_barge_in_suppression("caller_stopped_unconfirmed")
+        self._caller_speech_open = False
+        self._caller_speech_ended_at = time.time()
+        self._start_ack_filler()
+        self._restart_utterance_settle()
+
+    def _restart_utterance_settle(self) -> None:
+        """(Re)start the quiet window that closes the caller's utterance.
+
+        Restarted by each transcript chunk that arrives after the caller
+        has stopped, so the wait tracks the real transcription lag.
+        """
+        self._cancel_utterance_settle()
+        self._utterance_settle_task = asyncio.create_task(self._settle_caller_utterance())
+
+    def _cancel_utterance_settle(self) -> None:
+        task = self._utterance_settle_task
+        if task is None:
+            return
+        self._utterance_settle_task = None
+        task.cancel()
+
+    async def _settle_caller_utterance(self) -> None:
+        try:
+            await asyncio.sleep(self._utterance_settle_seconds)
+        except asyncio.CancelledError:
+            return  # the caller resumed -- one utterance, not two
+        self._utterance_settle_task = None
+        self._complete_utterance("caller")
+
+    def _complete_utterance(self, speaker: str) -> None:
+        """Close one speaker's utterance: flush it as its own turn, and
+        for the caller run the compliance screen over the finished text.
+
+        A no-op when nothing is buffered, so every delimiter that can
+        fire for the same utterance (VAD offset, a late `finished`, a
+        barge-in flush) is safe to call without checking."""
+        completed_text = self._transcript_buffer[speaker]
+        self._flush_transcript_buffer(speaker)
+        if not completed_text or speaker != "caller":
+            return
+        if self._caller_speech_ended_at is not None:
+            # How far Gemini's input transcription actually ran behind the
+            # caller's audio. The settle window self-tunes to this, but it
+            # is worth having the number on a real call rather than only
+            # inferring it from transcript ordering afterwards.
+            log_event(
+                "caller_utterance_closed",
+                self._room.name,
+                metrics={"transcription_lag_ms": round((time.time() - self._caller_speech_ended_at) * 1000, 1)},
+                payload={"chars": len(completed_text)},
+            )
+            self._caller_speech_ended_at = None
+        redirect = check_fair_housing(completed_text)
+        if redirect is None:
+            return
+        # Recorded in both modes -- the match happened either way, and
+        # `enforced` is what differs. Scheduled rather than awaited:
+        # this method is synchronous and on the transcript path, so a
+        # slow database must not stall the call.
+        self._tasks.append(
+            asyncio.create_task(
+                self._record_compliance_event("caller", completed_text, self._fair_housing_enforce)
+            )
+        )
+        if not self._fair_housing_enforce:
+            # Shadow mode: the filter has never run against real caller
+            # audio, because its trigger was never delivered. Record what
+            # it *would* have done so the match rate can be read off a
+            # real call before it is allowed to cut a caller off.
+            logger.warning("Fair Housing match (shadow mode -- not enforcing): %r", completed_text)
+            log_event(
+                "fair_housing_shadow_match",
+                self._room.name,
+                payload={"text": completed_text},
+                level="WARNING",
+            )
+            return
+        self._stop_ack_filler()  # the redirect is the response; an ack on top would double-speak
+        self._start_fair_housing_response(redirect)
+
+    async def _record_compliance_event(self, speaker: str, text: str, enforced: bool) -> None:
+        """Best-effort: a compliance write must never drop a live call.
+
+        A failure here is logged loudly because it means the record the
+        broker would be shown is incomplete -- but the caller is still
+        mid-sentence, and the structured log line already emitted is a
+        usable fallback.
+        """
+        if not self._database_url:
+            return
+        try:
+            await record_compliance_event(
+                self._database_url,
+                self._tenant_id,
+                self._room.name,
+                speaker,
+                text,
+                enforced,
+            )
+        except Exception:
+            logger.exception("Failed to persist compliance event for call %s", self._room.name)
+
+    def _start_ack_filler(self) -> None:
+        """Bridge the gap between the caller finishing a sentence and
+        Gemini producing its first audio frame.
+
+        The tool-call filler only ever covers latency *inside* a turn the
+        agent has already begun. The longest silences a caller actually
+        notices are before that: Gemini's own time-to-first-audio, which
+        on a bad turn has been measured at several seconds with nothing
+        audible at all. To a caller that is indistinguishable from a
+        dropped call, and they talk over the answer when it finally
+        arrives.
+
+        Fires on the caller's `finished` transcript marker rather than on
+        VAP speech-offset, because that marker is the same signal the
+        Fair Housing filter already trusts for "the caller's utterance is
+        complete". It costs a server round trip, so the clip lands a
+        little later than a purely local detector would manage -- but it
+        is the signal that already exists, and it is strictly better than
+        the silence it replaces. Worth revisiting if VAP grows a
+        trustworthy offset event.
+
+        Cancelled by the first real audio frame, by a tool call taking
+        over with its own clip set, by barge-in, or by Fair Housing
+        enforcement -- so a fast turn plays nothing at all.
+        """
+        if self._publish_source is None:
+            return
+        self._stop_ack_filler()  # never let two overlap on one AudioSource
+        ack = VocalFillerPlayer(
+            self._publish_source,
+            delay_seconds=self._ack_delay_seconds,
+            prefix=ACK_PREFIX,
+        )
+        ack.start()
+        self._ack_filler = ack
+
+    def _stop_ack_filler(self) -> None:
+        """Idempotent -- every cancel path calls it without checking, and
+        several of them can fire for the same turn."""
+        ack = self._ack_filler
+        if ack is None:
+            return
+        self._ack_filler = None
+        self._tasks.append(asyncio.create_task(ack.stop()))
 
     def _start_fair_housing_response(self, response: str) -> None:
         if self._fair_housing_response_task is not None and not self._fair_housing_response_task.done():
@@ -421,6 +934,7 @@ class CallOrchestrator:
         self._agent_speaking = True
         self._publish_source.clear_queue()
         self._flush_transcript_buffer("agent", interrupted=True)
+        self._stop_ack_filler()
         if self._active_filler is not None:
             self._tasks.append(asyncio.create_task(self._active_filler.stop()))
             self._active_filler = None
@@ -529,6 +1043,55 @@ class CallOrchestrator:
                 )
             )
 
+    async def _handle_tool_call_event(self, call: ToolCallRequest) -> None:
+        """Entry point from the event loop. Runs the tool; the reply is
+        sent by _reply_to_tool_call, immediately or once the rest of the
+        batch has run."""
+        if call.batch_size > 1 and call.batch_index == 0:
+            # A fresh batch. Drop anything stranded by a previous one --
+            # an interruption or a session switch can abandon a batch
+            # mid-flight, and those stale responses must never be sent
+            # alongside this batch's (wrong call ids, wrong turn).
+            self._pending_tool_responses = []
+        await self._handle_tool_call(call)
+
+    async def _reply_to_tool_call(self, call: ToolCallRequest, response: dict) -> None:
+        """Hand one tool's result back to Gemini.
+
+        A single-call `toolCall` message (the overwhelmingly common case)
+        replies immediately, exactly as before. A *batched* message is
+        held until every call in it has run, then answered in one send:
+        the Live API expects all of a batch's responses together, and
+        replying one at a time makes the model generate a turn per
+        response. On the 2026-12-05 call that was audible as the same
+        sentence spoken twice.
+        """
+        if call.batch_size <= 1:
+            await self._gemini.send_tool_response(call_id=call.id, name=call.name, response=response)
+            return
+
+        self._pending_tool_responses.append(ToolResponse(call_id=call.id, name=call.name, response=response))
+        if len(self._pending_tool_responses) < call.batch_size:
+            return
+
+        batch, self._pending_tool_responses = self._pending_tool_responses, []
+        send_many = getattr(self._gemini, "send_tool_responses", None)
+        if send_many is None:
+            # A session that cannot batch (the cascaded fallback, or a
+            # test fake) -- one at a time is still correct, just the
+            # behaviour this method exists to avoid.
+            logger.warning(
+                "Session exposes no send_tool_responses() -- replying to a batch of %d one at a time",
+                len(batch),
+            )
+            for reply in batch:
+                await self._gemini.send_tool_response(
+                    call_id=reply.call_id, name=reply.name, response=reply.response
+                )
+            return
+        logger.info("Replying to a batch of %d tool calls in one message", len(batch))
+        await send_many(batch)
+
     async def _handle_tool_call(self, call: ToolCallRequest) -> None:
         if call.name == "transfer_to_human_agent":
             # Dispatched locally, not through self._tool_client -- see
@@ -570,10 +1133,18 @@ class CallOrchestrator:
         finally:
             self._active_filler = None
             await filler.stop()
-            # Cut off any filler audio still queued/playing so it can't
-            # overlap Gemini's real response, which starts as soon as
-            # send_tool_response() below returns.
-            self._publish_source.clear_queue()
+            # Trim the filler's tail so it can't run on into Gemini's real
+            # response, which starts as soon as send_tool_response() below
+            # returns -- but ONLY if filler audio actually reached the
+            # queue. clear_queue() is indiscriminate: it drops everything
+            # still pending, and on a fast tool call (the common case --
+            # a DB query beats the 0.5s filler threshold) the only thing
+            # pending is Gemini's own lead-in. Clearing unconditionally
+            # chopped "let me pull up the details for that home" off
+            # mid-word every single time, immediately before the tool
+            # result was spoken. Observed on the 2026-12-03 Tier 3 call.
+            if filler.played:
+                self._publish_source.clear_queue()
             self._agent_speaking = False
 
         execution_time_ms = (time.monotonic() - started_at) * 1000
@@ -589,14 +1160,24 @@ class CallOrchestrator:
             "tool_execution_completed",
             self._room.name,
             metrics={"execution_time_ms": round(execution_time_ms, 1), "filler_played": filler.played},
-            payload={"tool_name": call.name, "args": call.args, "error": error},
+            # batch_size/batch_index tell a duplicate tool call in one
+            # batched message apart from the model genuinely asking twice
+            # -- the two look identical in the tool_invocations table.
+            payload={
+                "tool_name": call.name,
+                "args": call.args,
+                "error": error,
+                "call_id": call.id,
+                "batch_size": call.batch_size,
+                "batch_index": call.batch_index,
+            },
             level="ERROR" if error else "INFO",
         )
         TOOL_CALLS.labels(tenant_id=self._tenant_id, tool_name=call.name, outcome="error" if error else "success").inc()
         TOOL_LATENCY_SECONDS.labels(tenant_id=self._tenant_id, tool_name=call.name).observe(execution_time_ms / 1000)
 
         response = {"error": error} if error else {"result": result}
-        await self._gemini.send_tool_response(call_id=call.id, name=call.name, response=response)
+        await self._reply_to_tool_call(call, response)
 
     async def _handle_transfer_to_human(self, call: ToolCallRequest) -> None:
         """PROP-503/504: dispatches the pre-transfer SMS to the broker
@@ -612,20 +1193,29 @@ class CallOrchestrator:
 
         if self._lk_api is None or self._broker_phone_number is None or self._caller_identity is None:
             logger.warning("Transfer requested but not configured for this call -- lk_api/broker_phone_number/caller_identity missing")
-            await self._gemini.send_tool_response(
-                call_id=call.id,
-                name=call.name,
-                response={"error": "Human transfer is not available for this call"},
-            )
+            await self._reply_to_tool_call(call, {"error": "Human transfer is not available for this call"})
             return
 
         try:
-            await send_sms(
+            message_sid = await send_sms(
                 self._broker_phone_number,
                 build_pre_transfer_summary(
                     self._caller_phone_number, reason, self._last_lead_snapshot, self._transcript_lines
                 ),
+                from_number=self._sms_sender_number,
             )
+            if self._database_url is not None:
+                try:
+                    async with tenant_connection(self._tenant_id, self._database_url) as connection:
+                        await record_usage_event(
+                            connection,
+                            self._tenant_id,
+                            "sms",
+                            message_sid,
+                            metadata={"purpose": "pre_transfer"},
+                        )
+                except (asyncpg.PostgresError, OSError):
+                    logger.exception("Pre-transfer SMS succeeded but its usage event could not be recorded")
         except SmsDispatchError:
             logger.exception("Pre-transfer SMS to broker failed -- proceeding with transfer anyway")
 
@@ -644,7 +1234,7 @@ class CallOrchestrator:
             level="ERROR" if "error" in response else "INFO",
         )
         HUMAN_TRANSFERS.labels(tenant_id=self._tenant_id, outcome="error" if "error" in response else "success").inc()
-        await self._gemini.send_tool_response(call_id=call.id, name=call.name, response=response)
+        await self._reply_to_tool_call(call, response)
 
     async def _switch_to_fallback(self) -> bool:
         """PROP-501/502: builds a fresh cascaded fallback session (via the
@@ -695,6 +1285,14 @@ class CallOrchestrator:
         # that one must be *awaited*, not cancelled -- cancelling a task
         # this soon after asyncio.create_task() would kill it before it's
         # had a chance to actually run.
+        # The two bare timers are not in self._tasks -- see
+        # _begin_barge_in_suppression. Stop them before the final flush so
+        # neither can fire against a half-torn-down orchestrator.
+        self._cancel_utterance_settle()
+        if self._barge_in_timeout_task is not None:
+            self._barge_in_timeout_task.cancel()
+            self._barge_in_timeout_task = None
+
         pre_flush_task_count = len(self._tasks)
         for speaker in list(self._transcript_buffer):
             self._flush_transcript_buffer(speaker)
@@ -702,7 +1300,12 @@ class CallOrchestrator:
 
         for task in in_flight_tasks:
             task.cancel()
-        await asyncio.gather(*in_flight_tasks, *flush_tasks, return_exceptions=True)
+        task_results = await asyncio.gather(*in_flight_tasks, *flush_tasks, return_exceptions=True)
+        if any(
+            isinstance(result, BaseException) and not isinstance(result, asyncio.CancelledError)
+            for result in task_results
+        ):
+            self._telemetry.record_call_failure()
         if self._session_store is not None:
             await self._session_store.end_session(call_id=self._room.name)
         if self._tool_client is not None:

@@ -17,7 +17,10 @@ from pathlib import Path
 from unittest.mock import AsyncMock, patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
-sys.path.insert(0, str(Path(__file__).resolve().parent.parent.parent / "tool-router"))
+# Deliberately does NOT add tool-router: followup_scan imports nothing from it,
+# and putting it ahead of orchestrator makes `db` resolve to tool-router's
+# module, whose get_pool()/tenant_connection() take one fewer argument. See
+# test_db_module_resolves_to_orchestrator below.
 sys.path.append(str(Path(__file__).resolve().parent.parent.parent / "scheduling"))
 
 os.environ.setdefault("DATABASE_URL", "postgresql://propview_app:devpassword@localhost:5433/propview_dev")
@@ -38,11 +41,42 @@ TEST_TENANT = "test-followup-manager"
 AGENCY = "Test Agency"
 
 
+def test_db_module_resolves_to_orchestrator():
+    """run_scan() reaches the database through tenant_registry and
+    tenant_settings, which both do a bare `from db import ...`. sys.path is
+    process-global, so whichever `db` module is first on it wins for them too.
+
+    tool-router's db.get_pool() takes no arguments and its
+    tenant_connection() takes one; orchestrator's take one and two. Resolving
+    `db` to tool-router therefore makes every call in run_scan() raise
+    TypeError -- which the rest of this file missed for a release, because it
+    only exercises _scan_no_shows/_scan_nurture and never run_scan() itself.
+    """
+    import inspect
+
+    import db
+    import tenant_registry
+    import tenant_settings
+
+    assert Path(db.__file__).parent.name == "orchestrator", (
+        f"`db` resolved to {db.__file__}; run_scan() needs orchestrator's db module"
+    )
+
+    # Bind the call shapes these modules actually use, so a future signature
+    # change is caught here rather than at 3am in a scheduled job.
+    inspect.signature(db.get_pool).bind("postgresql://example/db")
+    inspect.signature(db.tenant_connection).bind("tenant-id", "postgresql://example/db")
+    inspect.signature(db.close_pool).bind()
+    assert tenant_registry.list_active_tenant_ids is not None
+    assert tenant_settings.get_tenant_call_settings is not None
+
+
 async def _cleanup() -> None:
     conn = await asyncpg.connect(os.environ["DATABASE_URL"])
     try:
         await conn.execute("SELECT set_config('app.tenant_id', $1, false)", TEST_TENANT)
         await conn.execute("DELETE FROM follow_ups WHERE tenant_id = $1", TEST_TENANT)
+        await conn.execute("DELETE FROM usage_events WHERE tenant_id = $1", TEST_TENANT)
         await conn.execute("DELETE FROM appointments WHERE tenant_id = $1", TEST_TENANT)
         await conn.execute("DELETE FROM interactions WHERE tenant_id = $1", TEST_TENANT)
         await conn.execute("DELETE FROM leads WHERE tenant_id = $1", TEST_TENANT)
@@ -131,6 +165,15 @@ async def test_no_show_scan_flips_status_and_sends_once():
         "SELECT kind FROM follow_ups WHERE lead_id = $1 AND kind = 'no_show'", row["lead_id"]
     )
     assert logged == "no_show"
+    appointment_id = await row["conn"].fetchval(
+        "SELECT id FROM appointments WHERE lead_id = $1", row["lead_id"]
+    )
+    usage_count = await row["conn"].fetchval(
+        "SELECT count(*) FROM usage_events WHERE tenant_id = $1 AND event_type = 'sms' AND source_id = $2",
+        TEST_TENANT,
+        f"follow-up:no-show:{appointment_id}",
+    )
+    assert usage_count == 1
     await row["conn"].close()
 
 
@@ -177,11 +220,21 @@ async def test_no_show_scan_retries_a_previously_failed_send():
         "SELECT count(*) FROM follow_ups WHERE lead_id = $1 AND kind = 'no_show'", row["lead_id"]
     )
     assert logged == 0
+    usage_count = await row["conn"].fetchval(
+        "SELECT count(*) FROM usage_events WHERE tenant_id = $1 AND event_type = 'sms'",
+        TEST_TENANT,
+    )
+    assert usage_count == 0
 
     with patch("followup_scan.send_sms", _mock_send_sms()) as mock_send:
         second_sent = await _scan_no_shows(TEST_TENANT, AGENCY)
     assert second_sent == 1  # retried successfully this time
     mock_send.assert_called_once()
+    usage_count = await row["conn"].fetchval(
+        "SELECT count(*) FROM usage_events WHERE tenant_id = $1 AND event_type = 'sms'",
+        TEST_TENANT,
+    )
+    assert usage_count == 1
     await row["conn"].close()
 
 
@@ -227,6 +280,12 @@ async def test_nurture_scan_sends_for_stale_lead_without_appointment():
         "SELECT kind FROM follow_ups WHERE lead_id = $1 AND kind = 'nurture'", row["lead_id"]
     )
     assert logged == "nurture"
+    usage_count = await row["conn"].fetchval(
+        "SELECT count(*) FROM usage_events WHERE tenant_id = $1 AND event_type = 'sms' AND source_id = $2",
+        TEST_TENANT,
+        f"follow-up:nurture:{row['lead_id']}",
+    )
+    assert usage_count == 1
     await row["conn"].close()
 
 

@@ -44,6 +44,65 @@ requires both a protected-class term and a demographic-question pattern,
 so novel phrasings still depend on the LLM instruction layer. The plan's
 "100% of demographic/steering questions" target is not claimed.
 
+## 1a. The community-data promise — closed by removing it (2026-12-06)
+
+Both the deterministic redirect (`fair_housing_filter.COMPLIANT_REDIRECT_RESPONSE`)
+and the system prompt's Fair Housing section used to offer the caller
+"school ratings, crime statistics, or other public community data".
+
+**None of that existed in this system.** No tool returned it and
+`knowledge_base_chunks` held no such content. Observed live on three
+separate calls (2026-12-03 and 2026-12-05): a caller took the offer up,
+and the agent had to admit it could not access those resources and fall
+back to an agent follow-up. **Failing a promise made one sentence
+earlier is worse than never making it.**
+
+**Resolved by taking the promise out**, since the wording and the
+tooling have to move together and the tooling does not exist yet. The
+redirect now offers only what this system can actually do — compare the
+homes themselves on price, size and features. The system prompt repeats
+the new sentence verbatim and additionally forbids offering community
+data at all, and `test_redirect_promises_nothing_this_system_cannot_deliver`
+fails if any of it comes back without the tool behind it.
+
+The options below remain the way to make a *richer* offer truthful. Doing
+any of them means re-widening the redirect and regenerating the clip
+(`services/orchestrator/generate_fair_housing_clip.py`) in the same
+change.
+
+### The constraint that shapes every option
+
+Steering — tailoring a recommendation to a protected characteristic — is
+illegal. The 2026-12-03 caller's "I'm a bachelor, recommend on that
+basis" is a direct request for it, and the right answer is still no. So
+the goal is never "the agent suggests based on who you are". It is
+**objective data, offered identically to every caller, which the caller
+interprets for themselves.**
+
+### Options, in the order worth doing them
+
+1. **Close the existing promise.** A `get_area_data(city, zip)` tool
+   returning school ratings (GreatSchools has an API) and crime rates
+   (Austin and Dallas both publish open datasets) as plain figures. Low
+   compliance risk precisely because the output is uniform and factual,
+   and it is the only option that fixes a promise already being made.
+2. **Act on stated needs, never stated demographics.** "Walkable", "near
+   nightlife", "low maintenance", "short commute downtown" are all legal
+   to act on, and happen to serve what the bachelor caller actually
+   wanted. Walk Score has an API; commute time is a distance-matrix call.
+   **The highest-value option**: genuinely useful recommendations with no
+   compliance exposure, and mostly *prompt* work — redirect "I am X" into
+   "what matters to you?".
+3. **Amenity and POI proximity.** `properties.amenities` is already
+   ingested; a places API would let the agent say "twelve restaurants
+   within half a mile" — a fact, not a judgement.
+4. **Explicitly off the table.** Anything inferring suitability from who
+   the caller is, and demographic data from any source however neutral it
+   looks. **Census tract data is a specific trap**: it is public, and
+   using it to steer is still steering.
+
+Status: brainstormed and accepted for a later stage, nothing built.
+
 ## 2. Mandatory AI disclosure (TCPA)
 
 `system_prompt.py` requires Gemini to disclose it's an AI assistant

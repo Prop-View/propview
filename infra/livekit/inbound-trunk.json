@@ -1,7 +1,7 @@
 {
   "trunk": {
     "name": "twilio-propview-trunk",
-    "numbers": ["REPLACE_WITH_TWILIO_DID"],
+    "numbers": ["+17372349908"],
     "allowed_addresses": []
   }
 }

@@ -9,7 +9,7 @@ Redis distributed locking on calendar slot keys during booking execution").
 from __future__ import annotations
 
 import sys
-from datetime import datetime, timedelta
+from datetime import timedelta
 from pathlib import Path
 
 import asyncpg
@@ -18,11 +18,13 @@ from pydantic import BaseModel
 from redis_client import get_redis_client
 from tools._calendar_context import get_calendar_client
 from tools._lead_context import ensure_contact_and_lead
+from tools._tenant_settings import get_tenant_operational_settings
 
 sys.path.append(str(Path(__file__).resolve().parent.parent.parent / "scheduling"))  # append, not insert(0) -- see _calendar_context.py
-from calendar_client import TimeSlot  # noqa: E402
+from calendar_client import TimeSlot, parse_iso_datetime  # noqa: E402
 from redis_lock import SlotLock, slot_lock_key  # noqa: E402
 from sms_dispatch import SmsDispatchError, build_appointment_confirmation, send_sms  # noqa: E402
+from usage_metering import record_usage_event  # noqa: E402
 
 
 class BookSiteVisitArgs(BaseModel):
@@ -49,7 +51,11 @@ async def book_site_visit(
     _, lead_id = await ensure_contact_and_lead(connection, tenant_id, caller_phone_number, lead_id)
 
     client = await get_calendar_client(connection, tenant_id)
-    slot = TimeSlot(datetime.fromisoformat(args.slot_start), datetime.fromisoformat(args.slot_end))
+    settings = await get_tenant_operational_settings(connection, tenant_id)
+    slot = TimeSlot(
+        client.normalize_datetime(parse_iso_datetime(args.slot_start)),
+        client.normalize_datetime(parse_iso_datetime(args.slot_end)),
+    )
     duration_minutes = int((slot.end - slot.start).total_seconds() // 60)
 
     lock_key = slot_lock_key(tenant_id, "primary", slot.start.isoformat())
@@ -58,8 +64,20 @@ async def book_site_visit(
         # lock: a concurrent booking that started (and already released
         # its own lock) just before this one acquired it could have taken
         # it in between check_calendar_slots and this call.
+        # min_notice_minutes=0 deliberately. This is verifying one specific
+        # slot the caller was already offered, not offering new ones -- and
+        # a slot offered at the edge of the notice window drifts inside it
+        # while the caller is still talking. Re-applying the floor here
+        # would reject a legitimately-offered slot at the moment of
+        # confirmation, which reads as a system fault to the caller. The
+        # travel buffer still applies, because that is a fact about whether
+        # the agent can physically be there, not a policy about offering.
         still_open = await client.find_open_slots(
-            slot.start, slot.end + timedelta(seconds=1), duration_minutes=duration_minutes, max_results=50
+            slot.start,
+            slot.end + timedelta(seconds=1),
+            duration_minutes=duration_minutes,
+            max_results=50,
+            min_notice_minutes=0,
         )
         if not any(s.start == slot.start for s in still_open):
             raise ValueError("That slot is no longer available -- please choose a different time")
@@ -70,8 +88,10 @@ async def book_site_visit(
 
         appointment_id = await connection.fetchval(
             """
-            INSERT INTO appointments (tenant_id, lead_id, property_id, scheduled_at, status, agent_name)
-            VALUES ($1, $2, $3, $4, 'scheduled', $5)
+            INSERT INTO appointments (
+                tenant_id, lead_id, property_id, scheduled_at, status, agent_name, calendar_event_id
+            )
+            VALUES ($1, $2, $3, $4, 'scheduled', $5, $6)
             RETURNING id
             """,
             tenant_id,
@@ -79,6 +99,10 @@ async def book_site_visit(
             args.property_id,
             slot.start,
             args.agent_name,
+            # Stored, not just returned (migration 020): without it there
+            # is no way back from this row to the agent's diary, so
+            # cancelling or moving the visit can only ever be half done.
+            event_id,
         )
 
     # SMS confirmation is best-effort and happens after the lock is
@@ -95,8 +119,19 @@ async def book_site_visit(
         # booking test suite on Windows, not assumed.
         hour_12 = slot.start.strftime("%I:%M %p").lstrip("0")
         formatted_time = f"{slot.start.strftime('%A, %B')} {slot.start.day} at {hour_12}"
-        body = build_appointment_confirmation(address, formatted_time)
-        await send_sms(caller_phone_number, body)
+        body = build_appointment_confirmation(address, formatted_time, agency_name=settings.agency_name)
+        message_sid = await send_sms(
+            caller_phone_number,
+            body,
+            from_number=settings.sms_sender_number,
+        )
+        await record_usage_event(
+            connection,
+            tenant_id,
+            "sms",
+            message_sid,
+            metadata={"purpose": "appointment_confirmation", "appointment_id": appointment_id},
+        )
         confirmation_sent = True
         await connection.execute("UPDATE appointments SET confirmation_sms_sent_at = now() WHERE id = $1", appointment_id)
     except SmsDispatchError:

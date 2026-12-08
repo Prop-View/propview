@@ -2,7 +2,7 @@
 PROP-302: Tests for the listing ingestion script against real Postgres
 and the real Gemini embeddings API (needs GEMINI_API_KEY).
 
-Run: DATABASE_URL=postgresql://propview_app:devpassword@localhost/propview_dev \
+Run: DATABASE_URL=postgresql://propview_app:devpassword@localhost:5433/propview_dev \
      GEMINI_API_KEY=... python -m pytest tests/ -v
 """
 
@@ -16,9 +16,9 @@ import asyncpg
 import pytest
 import pytest_asyncio
 
-from ingest_listings import chunk_text, ingest_directory
+from ingest_listings import _document_title, chunk_text, ingest_directory, split_sections
 
-DATABASE_URL = os.environ.get("DATABASE_URL", "postgresql://propview_app:devpassword@localhost/propview_dev")
+DATABASE_URL = os.environ.get("DATABASE_URL", "postgresql://propview_app:devpassword@localhost:5433/propview_dev")
 TEST_TENANT = "test-ingestion"
 
 
@@ -31,6 +31,77 @@ def test_chunk_text_collapses_whitespace_and_respects_size():
 
 def test_chunk_text_empty_input_returns_no_chunks():
     assert chunk_text("   \n\n  ") == []
+
+
+def test_chunk_text_never_splits_a_word():
+    """The blind slicer this replaced cut mid-word, so a chunk opened
+    with a fragment like "e buyer what range is realistic". That
+    fragment is embedded along with everything else and dilutes the
+    match -- it is the mechanism behind call 005's missed retrieval."""
+    text = "# Doc\n\n## Section\n\n" + "alpha bravo charlie delta echo " * 40
+    for chunk in chunk_text(text, size=200, overlap=30, title="Doc"):
+        body = chunk.split(" -- ", 1)[1]
+        assert all(word in {"alpha", "bravo", "charlie", "delta", "echo"} for word in body.split())
+
+
+SAMPLE = """# Buyer questions
+
+## What are closing costs?
+
+Lender fees and title insurance. A frequently cited range is 2-5%.
+
+## How long does it take?
+
+Around 30-45 days for a financed purchase.
+"""
+
+
+def test_split_sections_keeps_siblings_separate():
+    """An H2 must replace the previous H2 in the heading path, not nest
+    under it -- otherwise every section inherits its predecessor's
+    heading and the prefix stops identifying the section."""
+    assert [path for path, _ in split_sections(SAMPLE)] == [
+        ["What are closing costs?"],
+        ["How long does it take?"],
+    ]
+
+
+def test_split_sections_nests_subheadings():
+    text = "# T\n\n## Financing\n\nBody one.\n\n### Appraisal\n\nBody two.\n"
+    assert [path for path, _ in split_sections(text)] == [["Financing"], ["Financing", "Appraisal"]]
+
+
+def test_chunk_text_prefixes_every_chunk_with_title_and_heading():
+    chunks = chunk_text(SAMPLE, title="Buyer questions")
+    assert len(chunks) == 2
+    assert chunks[0].startswith("Buyer questions > What are closing costs? -- ")
+    assert chunks[1].startswith("Buyer questions > How long does it take? -- ")
+    # The whole point: the section's own answer travels with its heading
+    # rather than with the tail of the section before it.
+    assert "2-5%" in chunks[0]
+    assert "2-5%" not in chunks[1]
+
+
+def test_chunk_text_prefix_counts_against_the_size_budget():
+    """A long prefix must shorten the body, not push the chunk past
+    `size` -- the embedding model and the caller both assume the bound
+    holds."""
+    text = "# T\n\n## " + ("Heading word " * 6) + "\n\n" + ("body word " * 100)
+    for chunk in chunk_text(text, size=300, overlap=30, title="A fairly long document title"):
+        assert len(chunk) <= 300
+
+
+def test_chunk_text_without_headings_still_works():
+    """PDFs and plain .txt have no markdown structure; they must keep
+    chunking as one section rather than returning nothing."""
+    chunks = chunk_text("Just some prose. " * 80, size=300, overlap=30, title="Brochure")
+    assert len(chunks) > 1
+    assert all(c.startswith("Brochure -- ") for c in chunks)
+
+
+def test_document_title_prefers_the_h1_then_falls_back_to_the_filename():
+    assert _document_title(SAMPLE, "buyer-faq") == "Buyer questions"
+    assert _document_title("No headings here at all.", "buyer-faq") == "Buyer faq"
 
 
 @pytest_asyncio.fixture

@@ -25,6 +25,17 @@ superuser — Postgres always bypasses RLS for superusers, so connecting as
 one would make this isolation silently do nothing (found by testing it,
 not assumed — see `db/migrations/README.md`).
 
+## Tenant operational settings and usage metering
+
+Booking tools read the tenant's time zone, business hours, agency name,
+and SMS/WhatsApp sender numbers from `tenant_settings` while inside the
+same tenant-scoped connection. `BUSINESS_TIME_ZONE`,
+`BUSINESS_HOURS_START_HOUR`, `BUSINESS_HOURS_END_HOUR`, sender numbers,
+and `AGENCY_NAME` in `.env` are local-development fallbacks only.
+Successful booking-confirmation SMS sends create an idempotent
+`usage_events` row; failed sends are not counted. Monthly usage is
+available to the tenant through the Admin API's monthly-usage endpoint.
+
 ## Auth
 
 Closes `infra/observability/SECURITY_AUDIT.md` section 3's "no
@@ -83,6 +94,18 @@ POST /tools/call
 POST /tools/call
   {"name": "check_calendar_slots", "args": {"earliest": "2026-09-08T09:00:00", "search_days": 7}, "tenant_id": "default"}
   -> {"name": "check_calendar_slots", "result": {"available_slots": [{"start": "...", "end": "..."}, ...]}}
+
+  # When the caller names a time, pass it as preferred_start instead of
+  # earliest: the result then says whether that exact time is free and
+  # why not, and offers ranked alternatives rather than just the next
+  # thing after it.
+  {"name": "check_calendar_slots", "args": {"preferred_start": "2026-12-17T14:00:00"}, "tenant_id": "default"}
+  -> {"result": {"requested": {"start": "...", "end": "...", "available": false, "reason": "already_booked"},
+                 "available_slots": [{"start": "...", "end": "..."}, ...]}}
+
+  # reason is one of: already_booked, outside_hours, closed_that_day,
+  # too_soon, in_the_past. They are different sentences to say to a
+  # caller, and an agent that only knows "no" says the wrong one.
   -- PROP-403: up to 3 open slots (business hours minus Google Calendar
   -- freebusy) via ../scheduling/calendar_client.py.
 
