@@ -183,3 +183,73 @@ async def test_a_failing_tool_call_follows_the_same_rule() -> None:
     orch._publish_source.clear_queue.assert_not_called()
     response = orch._gemini.send_tool_response.await_args.kwargs["response"]
     assert "error" in response
+
+
+# --------------------------------------------------------------------
+# 3. the greeting is not interrupted by the line's own opening noise
+#    (2026-12-08, calendar-test-001: turn 0 flagged interrupted with no
+#    caller speech for another 1.4s)
+# --------------------------------------------------------------------
+
+
+@pytest.mark.asyncio
+async def test_the_greeting_track_holds_its_audio_back() -> None:
+    """Gemini runs its own VAD on whatever we send it. Comfort noise
+    reaching it alongside the kickoff is what flagged the agent's own
+    greeting as interrupted."""
+    orch = _make_orchestrator(greeting_audio_holdoff_seconds=0.25)
+    orch._forward_caller_audio_to_gemini = AsyncMock()
+
+    orch._start_forwarding_caller_audio(FakeTrack("TR_1"), FakeParticipant())
+    await _drain(orch)
+
+    assert orch._forward_caller_audio_to_gemini.await_args.args[1] == 0.25
+
+
+@pytest.mark.asyncio
+async def test_a_later_track_is_not_held_back() -> None:
+    """Only the track that triggers the greeting is racing it."""
+    orch = _make_orchestrator(greeting_audio_holdoff_seconds=0.25)
+    orch._forward_caller_audio_to_gemini = AsyncMock()
+
+    orch._start_forwarding_caller_audio(FakeTrack("TR_1"), FakeParticipant())
+    orch._start_forwarding_caller_audio(FakeTrack("TR_2"), FakeParticipant())
+    await _drain(orch)
+
+    assert orch._forward_caller_audio_to_gemini.await_args.args[1] == 0.0
+
+
+@pytest.mark.asyncio
+async def test_holdoff_can_be_disabled() -> None:
+    """0.0 restores the pre-fix behaviour exactly, so the change stays
+    measurable rather than arguable."""
+    orch = _make_orchestrator(greeting_audio_holdoff_seconds=0.0)
+    orch._forward_caller_audio_to_gemini = AsyncMock()
+
+    orch._start_forwarding_caller_audio(FakeTrack("TR_1"), FakeParticipant())
+    await _drain(orch)
+
+    assert orch._forward_caller_audio_to_gemini.await_args.args[1] == 0.0
+
+
+@pytest.mark.asyncio
+async def test_the_stream_is_not_opened_during_the_holdoff(monkeypatch) -> None:
+    """The frames must never be delivered to us at all -- not captured
+    and discarded, and not seen by the local VAD either."""
+    import orchestrator as orchestrator_module
+
+    opened_at: list[float] = []
+
+    def fake_from_track(**_kwargs):
+        opened_at.append(asyncio.get_running_loop().time())
+        raise RuntimeError("stop here -- opening the stream is all this test measures")
+
+    monkeypatch.setattr(orchestrator_module.rtc.AudioStream, "from_track", fake_from_track)
+
+    orch = _make_orchestrator()
+    started = asyncio.get_running_loop().time()
+    await asyncio.gather(
+        orch._forward_caller_audio_to_gemini(FakeTrack("TR_1"), 0.25), return_exceptions=True
+    )
+
+    assert opened_at and opened_at[0] - started >= 0.25

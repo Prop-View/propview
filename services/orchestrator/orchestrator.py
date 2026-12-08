@@ -181,6 +181,31 @@ GREETING_KICKOFF_TEXT = (
     "Open the call now, in one short turn. Do not read this note aloud.]"
 )
 
+# Hold caller audio back for a moment after the greeting kickoff is sent.
+#
+# _start_forwarding_caller_audio used to send the kickoff and start
+# streaming caller audio in the same breath. Gemini runs its own VAD on
+# whatever we send it, and a freshly-connected leg is not silent --
+# comfort noise, codec warm-up, a click. When that reached Gemini before
+# its greeting turn was underway, Gemini flagged its *own* greeting as
+# interrupted (`content.interrupted`, straight from the server -- never
+# through our local VAD, so §23's debounce could not touch it) and the
+# turn was flushed mid-sentence.
+#
+# Measured across 13 real calls in `conversation_turns`: turn_index 0
+# came back interrupted on 4 of them. The decisive pair is `calendar-test`
+# and `calendar-test-001` -- same day, same code, same machine, same
+# browser client, one clean and one interrupted. Nothing differed but
+# timing, which is what a race looks like.
+#
+# The cost is stated plainly: a caller who starts talking inside this
+# window is not heard for its duration. That is the right trade only
+# because it is the *opening* window -- the caller has just connected and
+# nobody has said anything yet -- and because what it protects is the
+# TCPA AI disclosure, which is the one turn in the call that must not be
+# chopped. Set to 0.0 to restore the old behaviour exactly.
+DEFAULT_GREETING_AUDIO_HOLDOFF_SECONDS = 0.5
+
 
 def build_gemini_tools(remote_tools: list[genai_types.Tool]) -> list[genai_types.Tool]:
     """Merges the Tool Router's remote tool schemas with locally-dispatched
@@ -228,6 +253,7 @@ class CallOrchestrator:
         fallback_session_factory: Callable[[], Awaitable[GeminiSessionLike]] | None = None,
         conversation_context: ConversationContextStore | None = None,
         greet_on_connect: bool = True,
+        greeting_audio_holdoff_seconds: float = DEFAULT_GREETING_AUDIO_HOLDOFF_SECONDS,
         backchannel_delay_seconds: float | None = DEFAULT_BACKCHANNEL_DELAY_SECONDS,
         utterance_settle_seconds: float = DEFAULT_UTTERANCE_SETTLE_SECONDS,
         barge_in_suppress_timeout_seconds: float = DEFAULT_BARGE_IN_SUPPRESS_TIMEOUT_SECONDS,
@@ -308,6 +334,9 @@ class CallOrchestrator:
         # spoken to. See GREETING_KICKOFF_TEXT.
         self._greet_on_connect = greet_on_connect
         self._greeting_sent = False
+        # Only applied on the track that actually triggers the greeting.
+        # See DEFAULT_GREETING_AUDIO_HOLDOFF_SECONDS.
+        self._greeting_audio_holdoff_seconds = greeting_audio_holdoff_seconds
         # None disables backchannel cues entirely. See
         # DEFAULT_BACKCHANNEL_DELAY_SECONDS.
         self._backchannel_delay_seconds = backchannel_delay_seconds
@@ -378,10 +407,13 @@ class CallOrchestrator:
         self._telemetry.record_track_subscribed(participant.identity)
         self._caller_identity = participant.identity  # needed for PROP-503's transfer_sip_participant call
         self._capture_caller_phone_number(participant)
-        self._maybe_greet_caller()
-        self._tasks.append(asyncio.create_task(self._forward_caller_audio_to_gemini(track)))
+        greeted = self._maybe_greet_caller()
+        # Only the track that triggered the greeting waits. A second track
+        # arriving later is not racing anything.
+        holdoff = self._greeting_audio_holdoff_seconds if greeted else 0.0
+        self._tasks.append(asyncio.create_task(self._forward_caller_audio_to_gemini(track, holdoff)))
 
-    def _maybe_greet_caller(self) -> None:
+    def _maybe_greet_caller(self) -> bool:
         """Make the agent speak first.
 
         Hooked to the caller's audio track rather than to `start()`,
@@ -394,17 +426,22 @@ class CallOrchestrator:
 
         Fires at most once per call -- a caller who publishes a second
         audio track must not be greeted twice.
+
+        Returns whether a kickoff was actually scheduled, so the caller
+        knows whether this track's audio needs holding back (see
+        DEFAULT_GREETING_AUDIO_HOLDOFF_SECONDS).
         """
         if not self._greet_on_connect or self._greeting_sent:
-            return
+            return False
         send_text = getattr(self._gemini, "send_text", None)
         if send_text is None:
             # The cascaded fallback session has no text-turn affordance.
             # Opening the call is worth having, not worth failing over.
             logger.info("Session exposes no send_text() -- skipping the connect greeting")
-            return
+            return False
         self._greeting_sent = True
         self._tasks.append(asyncio.create_task(self._send_greeting_kickoff(send_text)))
+        return True
 
     async def _send_greeting_kickoff(self, send_text) -> None:
         try:
@@ -427,7 +464,13 @@ class CallOrchestrator:
         phone_number = getattr(participant, "attributes", {}).get("sip.phoneNumber")
         self._caller_phone_number = phone_number or f"unknown-{self._room.name}"
 
-    async def _forward_caller_audio_to_gemini(self, track: rtc.Track) -> None:
+    async def _forward_caller_audio_to_gemini(self, track: rtc.Track, holdoff_seconds: float = 0.0) -> None:
+        if holdoff_seconds > 0:
+            # Deliberately before the stream is opened, so these frames are
+            # never delivered to us at all -- there is nothing to decide
+            # whether to drop, and the local VAD never sees them either.
+            logger.info("Holding caller audio %.2fs so the greeting is not interrupted", holdoff_seconds)
+            await asyncio.sleep(holdoff_seconds)
         stream = rtc.AudioStream.from_track(track=track, sample_rate=GEMINI_INPUT_RATE_HZ, num_channels=1)
         try:
             async for event in stream:

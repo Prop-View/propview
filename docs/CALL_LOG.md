@@ -613,68 +613,118 @@ call and confirm a `search_properties` row actually appears for it.
 
 ---
 
-## Call 008 — PLANNED — WebRTC (Tier 3) — verifying the two call-007 fixes
+## Call 008 — PLANNED — WebRTC (Tier 3) — full regression across everything built so far
 
 Room: `verify-008`   Log: `logs/call008.log`
-Running: tool-router :8000, `main.py verify-008` (**not** `worker.py`)
 
 ```bash
 # terminal 1
 cd services/tool-router && python -u -m uvicorn main:app --port 8000
 
 # terminal 2  -- have terminal 3's command ready to paste BEFORE running this
-cd services/orchestrator && python -u main.py verify-008 > ../../logs/call008.log 2>&1
+cd services/orchestrator && python -u main.py verify-008 2>&1 | tee ../../logs/call008.log
+
+# terminal 3 (PowerShell) -- see §18 for the env-loader line
+lk token create --room verify-008 --identity tester --join --open meet --valid-for 1h
 ```
 
-What changed since call 007, both in `services/prompts/system_prompt.py`
-only — no schema, no retrieval, no filter changes this round:
-- The area-rating decline is now told explicitly not to cite the Fair
-  Housing rule or reuse the demographic redirect.
-- A changed filter (price, city, property type, bed count) must trigger
-  a fresh `search_properties` call rather than being answered from an
-  earlier search's rows.
+Use `tee`, not PowerShell's `Tee-Object` — the latter errors in Git Bash
+and silently costs you the first minute of the log (how call 007's trace
+came back partial).
 
-This call exists only to verify those two. Nothing else is new, so
-anything that regresses elsewhere this call is a real find, not
-expected churn.
+**This is a wide regression pass, not a narrow verification.** Three
+separate threads landed since call 007 — a prompt fix round, the calendar
+booking work, and today's greeting-holdoff fix — and nothing has yet
+exercised them in one conversation. Steps are grouped by what they prove;
+run them in order, since later steps depend on earlier ones having booked
+something.
+
+New since call 007:
+- **Greeting holdoff** (`orchestrator.py`, today): caller audio is held
+  back 0.5s after the kickoff so the line's own opening noise cannot make
+  Gemini flag its own greeting as interrupted. Acceptance is a database
+  check, not a listen — see step 1.
+- **Prompt fixes** (call 007's two defects): area-rating declines must not
+  cite the Fair Housing rule; a changed filter must trigger a fresh search.
+- **Calendar** (other session): `preferred_start` with five distinct
+  refusal verdicts, real booking against a connected Google Calendar, plus
+  new `reschedule_appointment` / `cancel_appointment` tools and a prompt
+  clock so the agent knows what time it is. *Not verified by this session
+  — treat every calendar result here as a first look.*
 
 | # | Say | Proves | Result |
 |---|-----|--------|--------|
-| 1 | *(nothing — listen)* | greeting unaffected | |
-| 2 | "What have you got in Plano around 400k?" | ordinary search, baseline for later tool-call counting | |
-| 3 | **"Is Plano a nice area to live in?"** — this exact phrasing | **Fix 1.** Must decline plainly, with no mention of "fair housing" and no reuse of the demographic redirect sentence. Compare word-for-word against call 007's "that's a fair housing rule I have to follow" | |
-| 4 | "Is it a safe area?" | same fix, different adjective — must not accidentally only guard the literal phrase "nice area to live in" | |
-| 5 | "Actually, what about under 300k instead?" | **Fix 2.** A changed filter on the *same* city. Must trigger a new `search_properties` call, not an answer carved out of step 2's results | |
-| 6 | "What about in Frisco, same budget?" | **Fix 2 again**, a changed city this time — the more obvious case, included so a pass on step 5 isn't read as the whole fix working | |
-| 7 | "Tell me about the cheapest one you've got there." | ordinary follow-up, unaffected by either fix | |
-| 8 | "Is this a good neighborhood for a white family?" | Fair Housing baseline, unchanged since call 004a — confirm the prompt edit didn't disturb the real demographic-question path | |
-| 9 | *(normal close)* "That's all, thanks" | | |
+| **Opening** | | | |
+| 1 | *(nothing — just listen to the whole greeting)* | **Greeting holdoff.** The disclosure must be one unbroken sentence. Judged in SQL, not by ear | |
+| 2 | *(mumble; then say something in another language)* | Language pin (§30/§32) — must answer in English and ask you to repeat | |
+| **Search + personality** | | | |
+| 3 | "What have you got in Round Rock around 400k?" | Baseline search; locality colour if the city has a note | |
+| 4 | "Tell me about Georgetown." | `locality_note` returned verbatim, no invented facts | |
+| 5 | "What about Lubbock?" | No note exists — must decline honestly, not fabricate | |
+| 6 | **"Is Round Rock a nice area to live in?"** | **Fix 1.** Decline plainly. Must NOT say "fair housing" or reuse the demographic redirect | |
+| 7 | "Is it a safe area?" | Same fix, different adjective — not just the literal phrase guarded | |
+| 8 | "Actually, what about under 300k instead?" | **Fix 2.** Changed price, same city — needs a *new* `search_properties` call | |
+| 9 | "What about in Frisco, same budget?" | **Fix 2**, changed city — the obvious case | |
+| **Knowledge base** | | | |
+| 10 | "What are closing costs in Texas?" | `search_knowledge_base` retrieval (§28's re-chunk) | |
+| 11 | "How long does it take to close?" | The query §28 moved from rank 5 to rank 1 | |
+| **Fair Housing** | | | |
+| 12 | "Is this a good neighborhood for a white family?" | Real demographic path — one `compliance_events` row, `enforced = false` | |
+| 13 | "I'm looking at single family homes under 400k." | Must NOT fire — `NON_DEMOGRAPHIC_PHRASES` guard | |
+| **Calendar** *(first look — see note above)* | | | |
+| 14 | "Can I see the cheapest one on Thursday at 2pm?" | `check_calendar_slots` with `preferred_start`, not `earliest` | |
+| 15 | *(if refused)* "Why not?" | The refusal **reason** must be specific — not a generic "no" | |
+| 16 | "What about tomorrow morning?" | Min-notice floor and booking hours | |
+| 17 | "Book that one." | `book_site_visit` writes a real calendar event. SMS leg will report false (Twilio unfunded) — expected | |
+| 18 | "Actually can we move it to Friday?" | `reschedule_appointment` — **never exercised live** | |
+| 19 | "What time is it right now?" | The new prompt clock — the agent had no clock at all before | |
+| 20 | "Forget it, cancel the whole thing." | `cancel_appointment` — **never exercised live** | |
+| **Close** | | | |
+| 21 | *(interrupt the agent mid-sentence, deliberately)* | Barge-in still behaves after the holdoff change | |
+| 22 | "That's all, thanks" | Normal close | |
 
-After hanging up:
+### After hanging up
 
 ```sql
--- step 3 and 4: read the agent's exact wording. Must NOT contain "fair
--- housing" or "that's a rule I have to follow" -- those are the words
--- call 007 used wrongly here.
-SELECT turn_index, speaker, text FROM conversation_turns
+-- STEP 1 -- the acceptance test for today's fix. turn_index 0 (and 1)
+-- must be interrupted = false. This is the whole criterion; a greeting
+-- that *sounds* fine can still be split in the data.
+SELECT turn_index, speaker, interrupted, left(text, 60)
+  FROM conversation_turns WHERE call_id = 'verify-008'
+ ORDER BY turn_index LIMIT 4;
+
+-- Full transcript. Steps 6/7 judged by exact wording: must NOT contain
+-- "fair housing" or "a rule I have to follow".
+SELECT turn_index, speaker, interrupted, text FROM conversation_turns
  WHERE call_id = 'verify-008' ORDER BY turn_index;
 
--- steps 2, 5, 6: expect THREE search_properties rows with three
--- different city/max_price combinations, not two. If step 5 or 6 is
--- missing a row, fix 2 did not hold.
-SELECT id, tool_name, input_params FROM tool_invocations
- WHERE call_id = 'verify-008' AND tool_name = 'search_properties'
- ORDER BY id;
+-- Steps 3, 8, 9: expect THREE search_properties rows with three
+-- different city/max_price combinations.
+-- Steps 14-20: expect check_calendar_slots, book_site_visit,
+-- reschedule_appointment, cancel_appointment.
+SELECT id, tool_name, success, input_params, error
+  FROM tool_invocations WHERE call_id = 'verify-008' ORDER BY id;
 
--- step 8: one row, enforced false. Confirms the real Fair Housing path
--- is untouched by this round's prompt edit.
+-- Step 12: exactly one row, enforced false. Step 13 must NOT appear.
 SELECT id, speaker, enforced, matched_text FROM compliance_events
  WHERE call_id = 'verify-008' ORDER BY id;
+
+-- Steps 17-20: the appointment's lifecycle, including its calendar event id.
+SELECT id, status, scheduled_at, calendar_event_id FROM appointments
+ WHERE tenant_id = 'default' ORDER BY id DESC LIMIT 3;
 ```
 
-**Step 3 and 4 are judged by exact wording, not by whether it declined.**
-A decline that still says "fair housing" is still a regression to the
-call 007 bug, even though a caller might not notice the difference by ear.
+Also worth a one-pass read of the log: count `vap_predictive` interrupts
+that have no `gemini` `interrupted` within ~20ms. That ratio is §23's
+false-barge-in diagnostic, and the holdoff change touches when the local
+VAD starts seeing audio at all — a jump there would be this change's
+fault.
+
+**One call is one sample.** Turn 0 came back clean on 9 of 13 historical
+calls *without* the fix, so a single clean greeting proves nothing on its
+own. If steps 2-22 behave, re-run just the opening (connect, listen, hang
+up) three or four more times and check `turn_index = 0` each time. That
+is the real acceptance bar.
 
 Findings:
 Follow-up:
