@@ -36,6 +36,17 @@ DEFAULT_BUSINESS_HOURS = (9, 17)  # 9am-5pm, tenant-local time (see book_appoint
 DEFAULT_SLOT_MINUTES = 30
 GOOGLE_TOKEN_URI = "https://oauth2.googleapis.com/token"
 
+# Travel time held either side of an existing commitment. Google's
+# freebusy reports 12:00 as free when an event ends at 12:00, but the
+# agent is still across town; without this the system offers slots it
+# cannot honour. Per-tenant via tenant_settings.booking_buffer_minutes.
+DEFAULT_BUFFER_MINUTES = 30
+
+# How far ahead the earliest offerable slot must be. Stops a caller
+# taking a slot twenty minutes out that the agent finds out about when
+# their phone buzzes. Per-tenant via booking_min_notice_minutes.
+DEFAULT_MIN_NOTICE_MINUTES = 120
+
 # Monday-first, matching datetime.weekday() (Monday == 0).
 WEEKDAY_KEYS = ("mon", "tue", "wed", "thu", "fri", "sat", "sun")
 
@@ -104,6 +115,8 @@ class GoogleCalendarClient:
         time_zone: str = "UTC",
         business_hours: tuple[int, int] = DEFAULT_BUSINESS_HOURS,
         weekly_hours: "WeeklyHours | None" = None,
+        buffer_minutes: int = DEFAULT_BUFFER_MINUTES,
+        min_notice_minutes: int = DEFAULT_MIN_NOTICE_MINUTES,
     ):
         """`credentials_dict` -- the decrypted JSON blob from
         tenant_settings (see module docstring). Missing required keys
@@ -124,6 +137,8 @@ class GoogleCalendarClient:
         # Resolved once here so find_open_slots never has to care which
         # of the two a tenant actually configured.
         self.weekly_hours = weekly_hours or WeeklyHours.uniform(*business_hours)
+        self.buffer_minutes = max(0, buffer_minutes)
+        self.min_notice_minutes = max(0, min_notice_minutes)
         self._service = build("calendar", "v3", credentials=self._creds, cache_discovery=False)
 
     def normalize_datetime(self, value: datetime) -> datetime:
@@ -154,6 +169,7 @@ class GoogleCalendarClient:
         duration_minutes: int = DEFAULT_SLOT_MINUTES,
         business_hours: tuple[int, int] | None = None,
         max_results: int = 3,
+        min_notice_minutes: int | None = None,
     ) -> list[TimeSlot]:
         """Candidate slots at `duration_minutes` granularity within the
         tenant's bookable hours, minus whatever Google's freebusy API
@@ -165,9 +181,34 @@ class GoogleCalendarClient:
         search a specific range regardless of configuration (and for the
         pre-018 call shape). Normal use leaves it None and gets the
         tenant's per-weekday schedule.
+
+        `min_notice_minutes` overrides the configured notice floor. Pass 0
+        to check a specific slot that was already offered -- re-applying
+        the floor there would reject a slot that was legitimately offered
+        moments earlier and merely drifted inside the window while the
+        caller was talking (see tools/book_site_visit.py).
         """
         time_min = self.normalize_datetime(time_min)
         time_max = self.normalize_datetime(time_max)
+
+        # Nothing before now + notice is offerable, so start the search
+        # there rather than generating slots only to filter them out.
+        notice = self.min_notice_minutes if min_notice_minutes is None else max(0, min_notice_minutes)
+        if notice:
+            # Add in UTC, then convert: adding to a zone-aware local time
+            # is wall-clock arithmetic and would be an hour out across a DST
+            # boundary.
+            earliest = self.normalize_datetime(now_utc() + timedelta(minutes=notice))
+            if earliest > time_min:
+                time_min = earliest
+                # The floor lands at an arbitrary instant ("now + 2h" is
+                # 10:48:33), and the loop below starts the first candidate
+                # exactly there. Offering a caller 10:48:33 is not an
+                # offer anyone can act on -- round up onto a clean slot
+                # boundary first.
+                time_min = _round_up_to_slot(time_min, duration_minutes)
+        if time_min >= time_max:
+            return []
         schedule = WeeklyHours.uniform(*business_hours) if business_hours else self.weekly_hours
 
         # A tenant whose every day is closed would otherwise send the loop
@@ -176,7 +217,18 @@ class GoogleCalendarClient:
         if not schedule.has_any_open_day:
             return []
 
-        busy = await asyncio.to_thread(self._list_busy_slots_sync, time_min, time_max)
+        # Widen the freebusy window by the buffer as well: an event ending
+        # shortly BEFORE time_min still eats into the first bookable slot,
+        # and Google would not have reported it otherwise.
+        buffer = timedelta(minutes=self.buffer_minutes)
+        busy = await asyncio.to_thread(
+            self._list_busy_slots_sync, time_min - buffer, time_max + buffer
+        )
+        if buffer:
+            # Travel time: a slot may not touch either side of a real
+            # commitment. Inflating the busy blocks keeps the overlap test
+            # below a plain interval comparison rather than three cases.
+            busy = [TimeSlot(b.start - buffer, b.end + buffer) for b in busy]
 
         open_slots: list[TimeSlot] = []
         cursor = time_min
@@ -234,6 +286,22 @@ class GoogleCalendarClient:
         around this (see tools/book_site_visit.py) to avoid the race the
         plan's risk register flags."""
         return await asyncio.to_thread(self._book_event_sync, slot, summary, description)
+
+
+def _round_up_to_slot(moment: datetime, duration_minutes: int) -> datetime:
+    """The next clean slot boundary at or after `moment`.
+
+    Slots are offered on a grid running from the top of the hour. A
+    duration longer than an hour has no sub-hour grid to land on, so it
+    aligns to the hour itself.
+    """
+    grid = duration_minutes if 0 < duration_minutes <= 60 else 60
+    if moment.second or moment.microsecond:
+        moment = moment.replace(second=0, microsecond=0) + timedelta(minutes=1)
+    remainder = moment.minute % grid
+    if remainder:
+        moment += timedelta(minutes=grid - remainder)
+    return moment
 
 
 def now_utc() -> datetime:

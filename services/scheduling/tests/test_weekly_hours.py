@@ -17,7 +17,12 @@ import pytest
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
-from calendar_client import WEEKDAY_KEYS, TimeSlot, WeeklyHours  # noqa: E402
+from calendar_client import (  # noqa: E402
+    WEEKDAY_KEYS,
+    GoogleCalendarClient,
+    TimeSlot,
+    WeeklyHours,
+)
 
 CHICAGO = ZoneInfo("America/Chicago")
 
@@ -92,10 +97,13 @@ class FakeBusyCalendar:
         self.business_hours = (9, 17)
         self.weekly_hours = weekly_hours or WeeklyHours.uniform(9, 17)
         self._busy = busy or []
+        # These tests are about the weekday schedule, so neither policy is
+        # in play here; migration 019's own behaviour is covered by
+        # tests/test_buffer_and_notice.py.
+        self.buffer_minutes = 0
+        self.min_notice_minutes = 0
 
-    normalize_datetime = staticmethod(
-        lambda value: value if value.tzinfo else value.replace(tzinfo=CHICAGO)
-    )
+    normalize_datetime = GoogleCalendarClient.normalize_datetime
 
     def _list_busy_slots_sync(self, time_min, time_max):
         return self._busy

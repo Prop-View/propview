@@ -163,6 +163,10 @@ class TenantOperationalSettingsRequest(BaseModel):
     business_hours_start_hour: int | None = Field(default=None, ge=0, le=23)
     business_hours_end_hour: int | None = Field(default=None, ge=1, le=24)
     booking_hours: dict | None = Field(default=None)
+    # Ceilings mirror the CHECK constraints in migration 019. 0 is valid
+    # and meaningful for both: back-to-back showings, same-minute booking.
+    booking_buffer_minutes: int | None = Field(default=None, ge=0, le=240)
+    booking_min_notice_minutes: int | None = Field(default=None, ge=0, le=10080)
     voice_name: str | None = Field(default=None, min_length=1, max_length=80)
     greeting: str | None = Field(default=None, min_length=1, max_length=500)
 
@@ -878,6 +882,8 @@ OPERATIONAL_SETTING_COLUMNS = (
     "business_hours_start_hour",
     "business_hours_end_hour",
     "booking_hours",
+    "booking_buffer_minutes",
+    "booking_min_notice_minutes",
     "voice_name",
     "greeting",
 )

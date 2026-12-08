@@ -14,7 +14,9 @@ Run: DATABASE_URL=postgresql://propview_app:devpassword@localhost:5433/propview_
 import json
 import os
 import sys
+from datetime import datetime, timedelta
 from pathlib import Path
+from zoneinfo import ZoneInfo
 from unittest.mock import MagicMock, patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
@@ -120,6 +122,29 @@ def call_tool(client, name, args, caller_phone_number=None, lead_id=None):
     )
 
 
+CHICAGO = ZoneInfo("America/Chicago")
+
+
+def _availability_day() -> datetime:
+    """A weekday comfortably in the future, in the tenant's own zone.
+
+    check_calendar_slots applies the configured minimum-notice floor
+    (migration 019, 2h by default), so a hard-coded date empties the
+    search range the moment it falls into the past. The booking tests
+    below keep fixed dates on purpose: book_site_visit's re-check passes
+    min_notice_minutes=0, and their continuing to pass is the evidence
+    that override works.
+    """
+    day = datetime.now(CHICAGO).replace(hour=0, minute=0, second=0, microsecond=0) + timedelta(days=7)
+    while day.weekday() >= 5:
+        day += timedelta(days=1)
+    return day
+
+
+def _iso(day: datetime, hour: int, minute: int = 0) -> str:
+    return day.replace(hour=hour, minute=minute).isoformat()
+
+
 def _mock_calendar_build(busy_ranges=()):
     """Patches calendar_client.build so check_calendar_slots/book_site_visit
     exercise real slot-computation/locking/DB logic without a real Google
@@ -136,7 +161,10 @@ def _mock_calendar_build(busy_ranges=()):
 def test_check_calendar_slots_returns_open_slots(client):
     mock_service = _mock_calendar_build()
     with patch("calendar_client.build", return_value=mock_service):
-        resp = call_tool(client, "check_calendar_slots", {"earliest": "2026-09-08T09:00:00", "search_days": 1})
+        day = _availability_day()
+        resp = call_tool(
+            client, "check_calendar_slots", {"earliest": _iso(day, 9), "search_days": 1}
+        )
 
     assert resp.status_code == 200
     slots = resp.json()["result"]["available_slots"]
@@ -212,16 +240,21 @@ def test_booking_uses_tenant_calendar_and_sms_settings(client, property_id):
     try:
         availability_service = _mock_calendar_build()
         with patch("calendar_client.build", return_value=availability_service):
+            day = _availability_day()
             availability = call_tool(
                 client,
                 "check_calendar_slots",
-                {"earliest": "2026-09-08T08:30:00", "search_days": 1},
+                {"earliest": _iso(day, 8, 30), "search_days": 1},
             )
         assert availability.status_code == 200
         available_slot = availability.json()["result"]["available_slots"][0]["start"]
-        assert available_slot == "2026-09-08T09:00:00-05:00"
+        # The naive input comes back with the tenant's own offset applied,
+        # and rolled forward to the configured 9am open.
+        assert available_slot == _iso(day, 9)
         _, freebusy_kwargs = availability_service.freebusy().query.call_args
-        assert freebusy_kwargs["body"]["timeMin"] == "2026-09-08T08:30:00-05:00"
+        # Widened by the default 30-minute travel buffer: an event ending
+        # just before 08:30 still eats into the first bookable slot.
+        assert freebusy_kwargs["body"]["timeMin"] == _iso(day, 8)
 
         booking_service = _mock_calendar_build()
         with patch("calendar_client.build", return_value=booking_service), patch(

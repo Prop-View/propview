@@ -22,6 +22,11 @@ from calendar_client import GoogleCalendarClient, TimeSlot
 
 FAKE_CREDS = {"refresh_token": "rt", "client_id": "cid", "client_secret": "secret"}
 
+# These tests pin a fixed date and assert pure business-hours/overlap
+# arithmetic, so they pass min_notice_minutes=0: the default 2-hour floor
+# (migration 019) would otherwise empty any window that has since fallen
+# into the past. The floor itself is covered by tests/test_buffer_and_notice.py.
+
 
 def _make_client(busy_ranges: list[tuple[str, str]]) -> GoogleCalendarClient:
     with patch("calendar_client.build") as mock_build:
@@ -41,7 +46,11 @@ async def test_find_open_slots_skips_busy_ranges():
     client = _make_client([(f"{day.date()}T10:00:00", f"{day.date()}T11:00:00")])
 
     slots = await client.find_open_slots(
-        time_min=day.replace(hour=9), time_max=day.replace(hour=17), duration_minutes=30, max_results=3
+        time_min=day.replace(hour=9),
+        time_max=day.replace(hour=17),
+        duration_minutes=30,
+        max_results=3,
+        min_notice_minutes=0,
     )
 
     assert len(slots) == 3
@@ -61,6 +70,7 @@ async def test_find_open_slots_respects_business_hours():
         duration_minutes=30,
         business_hours=(9, 17),
         max_results=1,
+        min_notice_minutes=0,
     )
 
     assert len(slots) == 1
@@ -74,7 +84,9 @@ async def test_find_open_slots_returns_at_most_max_results():
     day = datetime(2026, 9, 8, 0, 0)
     client = _make_client([])
 
-    slots = await client.find_open_slots(day.replace(hour=9), day.replace(hour=17), duration_minutes=30, max_results=3)
+    slots = await client.find_open_slots(
+        day.replace(hour=9), day.replace(hour=17), duration_minutes=30, max_results=3, min_notice_minutes=0
+    )
 
     assert len(slots) == 3
 

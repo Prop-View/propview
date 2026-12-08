@@ -64,8 +64,20 @@ async def book_site_visit(
         # lock: a concurrent booking that started (and already released
         # its own lock) just before this one acquired it could have taken
         # it in between check_calendar_slots and this call.
+        # min_notice_minutes=0 deliberately. This is verifying one specific
+        # slot the caller was already offered, not offering new ones -- and
+        # a slot offered at the edge of the notice window drifts inside it
+        # while the caller is still talking. Re-applying the floor here
+        # would reject a legitimately-offered slot at the moment of
+        # confirmation, which reads as a system fault to the caller. The
+        # travel buffer still applies, because that is a fact about whether
+        # the agent can physically be there, not a policy about offering.
         still_open = await client.find_open_slots(
-            slot.start, slot.end + timedelta(seconds=1), duration_minutes=duration_minutes, max_results=50
+            slot.start,
+            slot.end + timedelta(seconds=1),
+            duration_minutes=duration_minutes,
+            max_results=50,
+            min_notice_minutes=0,
         )
         if not any(s.start == slot.start for s in still_open):
             raise ValueError("That slot is no longer available -- please choose a different time")

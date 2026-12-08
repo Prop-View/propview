@@ -65,4 +65,17 @@ async def get_calendar_client(connection: asyncpg.Connection, tenant_id: str) ->
         time_zone=settings.time_zone,
         business_hours=settings.business_hours,
         weekly_hours=WeeklyHours.from_config(settings.booking_hours),
+        # Only override the client's defaults when the tenant actually set
+        # a value. Passing None through would be read as zero and silently
+        # disable both, which is the opposite of "not configured".
+        **(
+            {"buffer_minutes": settings.booking_buffer_minutes}
+            if settings.booking_buffer_minutes is not None
+            else {}
+        ),
+        **(
+            {"min_notice_minutes": settings.booking_min_notice_minutes}
+            if settings.booking_min_notice_minutes is not None
+            else {}
+        ),
     )

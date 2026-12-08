@@ -21,6 +21,11 @@ class TenantOperationalSettings:
     # to every day -- including Sunday, which is why configuring this is
     # worth doing for any real agent.
     booking_hours: dict | None
+    # Minutes. None means "use the client default" rather than zero --
+    # 0 is a real, distinct choice (back-to-back showings allowed,
+    # same-minute booking allowed) and must not be confused with unset.
+    booking_buffer_minutes: int | None
+    booking_min_notice_minutes: int | None
 
 
 async def get_tenant_operational_settings(
@@ -29,7 +34,8 @@ async def get_tenant_operational_settings(
     row = await connection.fetchrow(
         """
         SELECT agency_name, sms_sender_number, whatsapp_sender_number, time_zone,
-               business_hours_start_hour, business_hours_end_hour, booking_hours
+               business_hours_start_hour, business_hours_end_hour, booking_hours,
+               booking_buffer_minutes, booking_min_notice_minutes
         FROM tenant_settings
         WHERE tenant_id = $1
         """,
@@ -69,6 +75,8 @@ async def get_tenant_operational_settings(
         # fallback by design: a per-weekday schedule is per-agent and
         # process-wide config could not express it meaningfully.
         booking_hours=_parse_booking_hours(row["booking_hours"] if row else None),
+        booking_buffer_minutes=row["booking_buffer_minutes"] if row else None,
+        booking_min_notice_minutes=row["booking_min_notice_minutes"] if row else None,
     )
 
 
