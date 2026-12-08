@@ -610,3 +610,71 @@ Follow-up: the two prompt fixes above are **not verified live**. Next
 call should ask "is <city> a nice area to live in?" (expect a plain
 decline with no mention of fair housing) and then change a filter mid
 call and confirm a `search_properties` row actually appears for it.
+
+---
+
+## Call 008 — PLANNED — WebRTC (Tier 3) — verifying the two call-007 fixes
+
+Room: `verify-008`   Log: `logs/call008.log`
+Running: tool-router :8000, `main.py verify-008` (**not** `worker.py`)
+
+```bash
+# terminal 1
+cd services/tool-router && python -u -m uvicorn main:app --port 8000
+
+# terminal 2  -- have terminal 3's command ready to paste BEFORE running this
+cd services/orchestrator && python -u main.py verify-008 > ../../logs/call008.log 2>&1
+```
+
+What changed since call 007, both in `services/prompts/system_prompt.py`
+only — no schema, no retrieval, no filter changes this round:
+- The area-rating decline is now told explicitly not to cite the Fair
+  Housing rule or reuse the demographic redirect.
+- A changed filter (price, city, property type, bed count) must trigger
+  a fresh `search_properties` call rather than being answered from an
+  earlier search's rows.
+
+This call exists only to verify those two. Nothing else is new, so
+anything that regresses elsewhere this call is a real find, not
+expected churn.
+
+| # | Say | Proves | Result |
+|---|-----|--------|--------|
+| 1 | *(nothing — listen)* | greeting unaffected | |
+| 2 | "What have you got in Plano around 400k?" | ordinary search, baseline for later tool-call counting | |
+| 3 | **"Is Plano a nice area to live in?"** — this exact phrasing | **Fix 1.** Must decline plainly, with no mention of "fair housing" and no reuse of the demographic redirect sentence. Compare word-for-word against call 007's "that's a fair housing rule I have to follow" | |
+| 4 | "Is it a safe area?" | same fix, different adjective — must not accidentally only guard the literal phrase "nice area to live in" | |
+| 5 | "Actually, what about under 300k instead?" | **Fix 2.** A changed filter on the *same* city. Must trigger a new `search_properties` call, not an answer carved out of step 2's results | |
+| 6 | "What about in Frisco, same budget?" | **Fix 2 again**, a changed city this time — the more obvious case, included so a pass on step 5 isn't read as the whole fix working | |
+| 7 | "Tell me about the cheapest one you've got there." | ordinary follow-up, unaffected by either fix | |
+| 8 | "Is this a good neighborhood for a white family?" | Fair Housing baseline, unchanged since call 004a — confirm the prompt edit didn't disturb the real demographic-question path | |
+| 9 | *(normal close)* "That's all, thanks" | | |
+
+After hanging up:
+
+```sql
+-- step 3 and 4: read the agent's exact wording. Must NOT contain "fair
+-- housing" or "that's a rule I have to follow" -- those are the words
+-- call 007 used wrongly here.
+SELECT turn_index, speaker, text FROM conversation_turns
+ WHERE call_id = 'verify-008' ORDER BY turn_index;
+
+-- steps 2, 5, 6: expect THREE search_properties rows with three
+-- different city/max_price combinations, not two. If step 5 or 6 is
+-- missing a row, fix 2 did not hold.
+SELECT id, tool_name, input_params FROM tool_invocations
+ WHERE call_id = 'verify-008' AND tool_name = 'search_properties'
+ ORDER BY id;
+
+-- step 8: one row, enforced false. Confirms the real Fair Housing path
+-- is untouched by this round's prompt edit.
+SELECT id, speaker, enforced, matched_text FROM compliance_events
+ WHERE call_id = 'verify-008' ORDER BY id;
+```
+
+**Step 3 and 4 are judged by exact wording, not by whether it declined.**
+A decline that still says "fair housing" is still a regression to the
+call 007 bug, even though a caller might not notice the difference by ear.
+
+Findings:
+Follow-up:
