@@ -30,7 +30,7 @@ load_dotenv()  # real gap found 2026-09-09: this was never called here --
 from fastapi import Depends, FastAPI, File, Form, HTTPException, Query, UploadFile  # noqa: E402
 from fastapi.middleware.cors import CORSMiddleware  # noqa: E402
 from fastapi.responses import JSONResponse, StreamingResponse  # noqa: E402
-from pydantic import BaseModel, Field, ValidationError  # noqa: E402
+from pydantic import BaseModel, Field, ValidationError, field_validator  # noqa: E402
 from redis.exceptions import RedisError  # noqa: E402
 
 from accounts import router as accounts_router  # noqa: E402
@@ -49,6 +49,16 @@ from calendar_oauth import router as calendar_oauth_router  # noqa: E402
 from crypto import decrypt, encrypt  # noqa: E402
 from db import close_pool, get_pool, tenant_connection  # noqa: E402
 from knowledge_upload import ingest_document  # noqa: E402
+from locality_notes import validate_locality_note  # noqa: E402
+
+# Mirrors scheduling/calendar_client.py's WEEKDAY_KEYS. Deliberately
+# duplicated rather than imported: reaching calendar_client would pull
+# googleapiclient/google-auth into admin-api's dependency set for one
+# tuple, and section 16's rule means declaring them in this service's
+# requirements too. Same call as the Fair Housing sentence in section 28
+# -- runtime coupling rejected, drift caught by a test instead
+# (tests/test_phase4_booking_hours.py::test_weekday_keys_match_scheduling).
+WEEKDAY_KEYS = ("mon", "tue", "wed", "thu", "fri", "sat", "sun")
 from rate_limit import (  # noqa: E402
     DASHBOARD_LIMIT,
     DEFAULT_LIMIT,
@@ -152,8 +162,60 @@ class TenantOperationalSettingsRequest(BaseModel):
     time_zone: str | None = Field(default=None, min_length=1, max_length=100)
     business_hours_start_hour: int | None = Field(default=None, ge=0, le=23)
     business_hours_end_hour: int | None = Field(default=None, ge=1, le=24)
+    booking_hours: dict | None = Field(default=None)
+    # Ceilings mirror the CHECK constraints in migration 019. 0 is valid
+    # and meaningful for both: back-to-back showings, same-minute booking.
+    booking_buffer_minutes: int | None = Field(default=None, ge=0, le=240)
+    booking_min_notice_minutes: int | None = Field(default=None, ge=0, le=10080)
     voice_name: str | None = Field(default=None, min_length=1, max_length=80)
     greeting: str | None = Field(default=None, min_length=1, max_length=500)
+
+    @field_validator("time_zone")
+    @classmethod
+    def validate_time_zone(cls, value: str | None) -> str | None:
+        """The PUT handler below already rejects an unknown zone, but it
+        catches only ZoneInfoNotFoundError. ZoneInfo also raises a plain
+        ValueError for a malformed key -- '/absolute' and 'America/../etc'
+        both do -- which escapes that handler as a 500 rather than a 422.
+        Catching both here closes that branch, and does it at the model so
+        the rule travels with the field."""
+        if value is None:
+            return None
+        try:
+            ZoneInfo(value)
+        except (ZoneInfoNotFoundError, ValueError) as exc:
+            raise ValueError(
+                f"{value!r} is not a known IANA time zone (e.g. 'America/Chicago')"
+            ) from exc
+        return value
+
+    @field_validator("booking_hours")
+    @classmethod
+    def validate_booking_hours(cls, value: dict | None) -> dict | None:
+        """Per-weekday bookable windows -- see 018_booking_hours.sql.
+        Validated here rather than at read time because a malformed
+        schedule that reaches tool-router surfaces as a failed booking
+        mid-call, which is the worst possible moment to discover it."""
+        if value is None:
+            return None
+        unknown = set(value) - set(WEEKDAY_KEYS)
+        if unknown:
+            raise ValueError(
+                f"unknown weekday key(s) {sorted(unknown)}; expected any of {list(WEEKDAY_KEYS)}"
+            )
+        for day, window in value.items():
+            if window is None:  # explicitly closed
+                continue
+            if not isinstance(window, dict) or set(window) != {"start", "end"}:
+                raise ValueError(f"{day!r} must be null or an object with exactly 'start' and 'end'")
+            start, end = window["start"], window["end"]
+            if not isinstance(start, int) or not isinstance(end, int) or isinstance(start, bool) or isinstance(end, bool):
+                raise ValueError(f"{day!r} start and end must be whole-hour integers")
+            if not 0 <= start <= 23 or not 1 <= end <= 24:
+                raise ValueError(f"{day!r} start must be 0-23 and end 1-24")
+            if start >= end:
+                raise ValueError(f"{day!r} start ({start}) must be before end ({end})")
+        return value
 
 
 class LeadUpdateRequest(BaseModel):
@@ -679,6 +741,98 @@ async def upload_knowledge_document(
     return {"filename": file.filename, "chunks_created": chunks}
 
 
+# --- Localities: the agent's local colour (017) ------------------------------
+#
+# Writable by the agency, unlike the seeded knowledge corpus, because
+# this is the one place the agent speaks *unsourced-sounding* sentences
+# about a place -- "Dell's headquarters is there". An agency opening in
+# a new market must be able to add a note without a deploy, or the
+# agent simply says nothing local there, forever.
+#
+# The steering-language guard is imported from db/ingestion rather than
+# restated here, the same reuse s29 protects for chunking: a guard that
+# exists in the seed script and not on the endpoint the agency actually
+# uses is a guard that does not exist.
+
+
+class LocalityIn(BaseModel):
+    state: str | None = None
+    notes: str
+
+
+@app.get(
+    "/admin/tenants/{tenant_id}/localities",
+    dependencies=[Depends(require_tenant_auth), Depends(rate_limited(DASHBOARD_LIMIT, budget="dashboard"))],
+)
+async def list_localities(tenant_id: str):
+    async with tenant_connection(tenant_id) as conn:
+        rows = await conn.fetch(
+            "SELECT * FROM localities WHERE tenant_id = $1 ORDER BY city", tenant_id
+        )
+    return {"items": [_row_to_dict(r) for r in rows]}
+
+
+@app.put(
+    "/admin/tenants/{tenant_id}/localities/{city}",
+    dependencies=[Depends(require_owner_or_machine), Depends(rate_limited())],
+)
+async def upsert_locality(
+    tenant_id: str,
+    city: str,
+    body: LocalityIn,
+    principal: AuthPrincipal = Depends(require_tenant_auth),
+):
+    try:
+        validate_locality_note(city, body.notes)
+    except Exception as exc:
+        # 422 with the offending terms named. A bare "invalid" would
+        # leave the agency guessing at which word it was, and the
+        # reason this is refused at all is not obvious from outside.
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
+
+    async with tenant_connection(tenant_id) as conn:
+        await conn.execute(
+            """
+            INSERT INTO localities (tenant_id, city, state, notes)
+            VALUES ($1, $2, $3, $4)
+            ON CONFLICT (tenant_id, lower(city), coalesce(state, ''))
+            DO UPDATE SET notes = EXCLUDED.notes, updated_at = now()
+            """,
+            tenant_id,
+            city,
+            body.state,
+            body.notes,
+        )
+        await write_audit(
+            conn, tenant_id, "locality.updated", principal.user_id,
+            "locality", city, {"state": body.state},
+        )
+    return {"city": city, "state": body.state, "notes": body.notes}
+
+
+@app.delete(
+    "/admin/tenants/{tenant_id}/localities/{city}",
+    dependencies=[Depends(require_owner_or_machine), Depends(rate_limited())],
+)
+async def delete_locality(
+    tenant_id: str,
+    city: str,
+    principal: AuthPrincipal = Depends(require_tenant_auth),
+):
+    async with tenant_connection(tenant_id) as conn:
+        deleted = await conn.execute(
+            "DELETE FROM localities WHERE tenant_id = $1 AND lower(city) = lower($2)",
+            tenant_id,
+            city,
+        )
+        if deleted.endswith(" 0"):
+            raise HTTPException(status_code=404, detail="Locality not found")
+        await write_audit(
+            conn, tenant_id, "locality.deleted", principal.user_id, "locality", city, {},
+        )
+    return {"deleted": city}
+
+
 @app.put(
     "/admin/tenants/{tenant_id}/branding",
     dependencies=[Depends(require_owner_or_machine), Depends(rate_limited())],
@@ -727,6 +881,9 @@ OPERATIONAL_SETTING_COLUMNS = (
     "time_zone",
     "business_hours_start_hour",
     "business_hours_end_hour",
+    "booking_hours",
+    "booking_buffer_minutes",
+    "booking_min_notice_minutes",
     "voice_name",
     "greeting",
 )
@@ -742,10 +899,19 @@ async def get_tenant_operational_settings(tenant_id: str):
             f"SELECT {', '.join(OPERATIONAL_SETTING_COLUMNS)} FROM tenant_settings WHERE tenant_id = $1",
             tenant_id,
         )
-    return {
+    settings = {
         column: row[column] if row else None
         for column in OPERATIONAL_SETTING_COLUMNS
     }
+    # asyncpg hands JSONB back as a str. Returning it raw would make this
+    # endpoint emit a JSON-encoded string where the PUT accepts an object,
+    # so a client could not round-trip its own settings.
+    if isinstance(settings.get("booking_hours"), str):
+        try:
+            settings["booking_hours"] = json.loads(settings["booking_hours"])
+        except ValueError:
+            settings["booking_hours"] = None
+    return settings
 
 
 @app.put(
@@ -814,6 +980,13 @@ async def set_tenant_operational_settings(
                 status_code=422,
                 detail="Business hours must be set or cleared as a valid start/end pair",
             )
+
+        # asyncpg registers no dict -> jsonb codec by default, so binding a
+        # dict to this column raises DataError. Serialize before binding;
+        # an explicit null stays null so a tenant can clear the schedule
+        # and fall back to the flat business-hours pair.
+        if updates.get("booking_hours") is not None:
+            updates["booking_hours"] = json.dumps(updates["booking_hours"])
 
         columns = list(updates)
         values = [tenant_id, *(updates[column] for column in columns)]
@@ -1089,11 +1262,20 @@ async def get_call_detail(tenant_id: str, call_id: str):
         analytics = await conn.fetchrow(
             "SELECT * FROM call_analytics WHERE call_id = $1", call_id,
         )
+        # Fair Housing matches for this call (016). Returned even when
+        # empty: "no compliance events on this call" is itself the thing
+        # a broker wants to be able to see, and an absent key reads as
+        # "not checked" rather than "nothing found".
+        compliance = await conn.fetch(
+            "SELECT * FROM compliance_events WHERE call_id = $1 ORDER BY id",
+            call_id,
+        )
     return {
         "interaction": _row_to_dict(interaction),
         "turns": [_row_to_dict(t) for t in turns],
         "tool_invocations": [_row_to_dict(t) for t in tools],
         "analytics": _row_to_dict(analytics) if analytics else None,
+        "compliance_events": [_row_to_dict(e) for e in compliance],
     }
 
 

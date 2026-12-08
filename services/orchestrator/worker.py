@@ -44,6 +44,7 @@ script used to verify this.
 
 from __future__ import annotations
 
+import asyncio
 import json
 import atexit
 import logging
@@ -79,6 +80,11 @@ AGENT_NAME = "propview-agent"
 METRICS_PORT = int(os.environ.get("METRICS_PORT", "9090"))
 SIP_DIALED_NUMBER_ATTRIBUTE = "sip.trunkPhoneNumber"
 
+# How long to wait for the SIP caller to show up in the dispatched room.
+# On a real inbound call the job request and the caller's own join race
+# each other, and the job usually wins -- see _await_sip_caller.
+SIP_PARTICIPANT_WAIT_SECONDS = 10.0
+
 
 class TenantResolutionError(RuntimeError):
     pass
@@ -94,12 +100,52 @@ def _get_dialed_number(room: rtc.Room) -> str:
         if participant.kind == rtc.ParticipantKind.PARTICIPANT_KIND_SIP
     ]
     if len(sip_participants) != 1:
+        logger.error(
+            "Tenant resolution: expected 1 SIP participant, found %d. Room participants: %s",
+            len(sip_participants),
+            [(p.identity, str(p.kind)) for p in room.remote_participants.values()],
+        )
         raise TenantResolutionError("Expected exactly one SIP caller in the dispatched room")
 
     dialed_number = sip_participants[0].attributes.get(SIP_DIALED_NUMBER_ATTRIBUTE)
     if not dialed_number:
+        # Carriers and LiveKit-native numbers have differed on this attribute's
+        # name; dump the whole set so the right key is visible immediately
+        # rather than costing another inbound call to discover.
+        logger.error(
+            "Tenant resolution: %r absent from SIP participant. All attributes: %s",
+            SIP_DIALED_NUMBER_ATTRIBUTE,
+            dict(sip_participants[0].attributes),
+        )
         raise TenantResolutionError("LiveKit SIP participant has no dialed-number attribute")
     return dialed_number
+
+
+async def _await_sip_caller(ctx: agents.JobContext) -> None:
+    """Block until the SIP caller is actually in the room.
+
+    LiveKit dispatches the job as the inbound call is being set up, not
+    after. On a real call the worker reliably wins that race and finds an
+    empty room, so reading `remote_participants` straight after connect()
+    resolved no tenant and hung up on every caller. (The 2026-10-14
+    dispatch proof never caught this: it joined a synthetic participant
+    *first* and then requested dispatch, so the participant was always
+    already there.)
+
+    `wait_for_participant` returns immediately if the participant has
+    already joined, so this stays correct for that ordering too. The
+    timeout matters -- without one, a call that drops during setup would
+    park a job here indefinitely.
+    """
+    try:
+        await asyncio.wait_for(
+            ctx.wait_for_participant(kind=rtc.ParticipantKind.PARTICIPANT_KIND_SIP),
+            timeout=SIP_PARTICIPANT_WAIT_SECONDS,
+        )
+    except asyncio.TimeoutError as exc:
+        raise TenantResolutionError(
+            f"No SIP caller joined within {SIP_PARTICIPANT_WAIT_SECONDS:.0f}s"
+        ) from exc
 
 
 async def _resolve_tenant_id(ctx: agents.JobContext) -> str:
@@ -118,6 +164,7 @@ async def _resolve_tenant_id(ctx: agents.JobContext) -> str:
     if not DATABASE_URL:
         raise TenantResolutionError("DATABASE_URL is required for inbound tenant resolution")
 
+    await _await_sip_caller(ctx)
     dialed_number = _get_dialed_number(ctx.room)
     tenant_id = await resolve_tenant_by_phone(DATABASE_URL, dialed_number)
     if tenant_id is None:

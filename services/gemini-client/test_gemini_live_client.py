@@ -132,3 +132,38 @@ def test_model_default_is_configurable(monkeypatch):
 
     monkeypatch.setenv("GEMINI_LIVE_MODEL", "custom-live-model")
     assert GeminiLiveSession(api_key="test-key")._model == "custom-live-model"
+
+
+def test_output_language_is_pinned_by_default(monkeypatch):
+    """Call 006 heard the agent switch to Spanish twice, mid-call.
+
+    Unset, the Live API picks the output language per turn from the
+    caller's audio, and picks wrong when it cannot make the audio out.
+    The pin has to survive a session with no voice configured too --
+    speech_config used to be built only when GEMINI_VOICE_NAME was set.
+    """
+    monkeypatch.setattr(gemini_live_client.genai, "Client", lambda **_kwargs: object())
+    monkeypatch.delenv("GEMINI_LANGUAGE_CODE", raising=False)
+    monkeypatch.delenv("GEMINI_VOICE_NAME", raising=False)
+
+    config = GeminiLiveSession(api_key="test-key")._config
+    assert config.speech_config is not None
+    assert config.speech_config.language_code == "en-US"
+    assert config.speech_config.voice_config is None
+
+    monkeypatch.setenv("GEMINI_VOICE_NAME", "Kore")
+    config = GeminiLiveSession(api_key="test-key")._config
+    assert config.speech_config.language_code == "en-US"
+    assert config.speech_config.voice_config.prebuilt_voice_config.voice_name == "Kore"
+
+
+def test_output_language_can_be_unpinned(monkeypatch):
+    """An empty value restores the Live API's own per-turn inference,
+    which is what a genuinely bilingual deployment would want back."""
+    monkeypatch.setattr(gemini_live_client.genai, "Client", lambda **_kwargs: object())
+    monkeypatch.setenv("GEMINI_LANGUAGE_CODE", "")
+    monkeypatch.delenv("GEMINI_VOICE_NAME", raising=False)
+    assert GeminiLiveSession(api_key="test-key")._config.speech_config is None
+
+    monkeypatch.setenv("GEMINI_LANGUAGE_CODE", "es-US")
+    assert GeminiLiveSession(api_key="test-key")._config.speech_config.language_code == "es-US"

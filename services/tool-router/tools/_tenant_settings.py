@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import os
 from dataclasses import dataclass
 
@@ -15,6 +16,16 @@ class TenantOperationalSettings:
     whatsapp_sender_number: str | None
     time_zone: str
     business_hours: tuple[int, int]
+    # Per-weekday bookable windows (018). None means this tenant has not
+    # configured one, and booking falls back to `business_hours` applied
+    # to every day -- including Sunday, which is why configuring this is
+    # worth doing for any real agent.
+    booking_hours: dict | None
+    # Minutes. None means "use the client default" rather than zero --
+    # 0 is a real, distinct choice (back-to-back showings allowed,
+    # same-minute booking allowed) and must not be confused with unset.
+    booking_buffer_minutes: int | None
+    booking_min_notice_minutes: int | None
 
 
 async def get_tenant_operational_settings(
@@ -23,7 +34,8 @@ async def get_tenant_operational_settings(
     row = await connection.fetchrow(
         """
         SELECT agency_name, sms_sender_number, whatsapp_sender_number, time_zone,
-               business_hours_start_hour, business_hours_end_hour
+               business_hours_start_hour, business_hours_end_hour, booking_hours,
+               booking_buffer_minutes, booking_min_notice_minutes
         FROM tenant_settings
         WHERE tenant_id = $1
         """,
@@ -58,4 +70,23 @@ async def get_tenant_operational_settings(
             and row["business_hours_end_hour"] is not None
             else (start_hour, end_hour)
         ),
+        # asyncpg hands JSONB back as a str unless a codec is registered,
+        # so parse rather than assuming a dict. There is no env-var
+        # fallback by design: a per-weekday schedule is per-agent and
+        # process-wide config could not express it meaningfully.
+        booking_hours=_parse_booking_hours(row["booking_hours"] if row else None),
+        booking_buffer_minutes=row["booking_buffer_minutes"] if row else None,
+        booking_min_notice_minutes=row["booking_min_notice_minutes"] if row else None,
     )
+
+
+def _parse_booking_hours(raw) -> dict | None:
+    if not raw:
+        return None
+    if isinstance(raw, dict):
+        return raw
+    try:
+        parsed = json.loads(raw)
+    except (TypeError, ValueError):
+        return None
+    return parsed if isinstance(parsed, dict) else None

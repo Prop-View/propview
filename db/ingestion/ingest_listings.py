@@ -15,6 +15,7 @@ from __future__ import annotations
 import argparse
 import asyncio
 import os
+import re
 from pathlib import Path
 
 import asyncpg
@@ -39,16 +40,125 @@ def extract_text(path: Path) -> str:
     return path.read_text(encoding="utf-8", errors="ignore")
 
 
-def chunk_text(text: str, size: int = CHUNK_SIZE_CHARS, overlap: int = CHUNK_OVERLAP_CHARS) -> list[str]:
-    text = " ".join(text.split())  # collapse whitespace/newlines
-    if not text:
-        return []
-    chunks = []
-    start = 0
-    while start < len(text):
-        end = start + size
-        chunks.append(text[start:end])
-        start = end - overlap
+HEADING_RE = re.compile(r"^(#{1,6})\s+(.+?)\s*#*$")
+
+
+def _document_title(text: str, fallback: str) -> str:
+    """The document's own H1 if it has one, else a readable form of the
+    filename. Used to prefix every chunk, so a chunk carries the
+    document it came from even when the retrieved text itself never
+    names it."""
+    for line in text.splitlines():
+        match = HEADING_RE.match(line.strip())
+        if match and len(match.group(1)) == 1:
+            return match.group(2).strip()
+    return fallback.replace("-", " ").replace("_", " ").strip().capitalize()
+
+
+def split_sections(text: str) -> list[tuple[list[str], str]]:
+    """Markdown text -> [(heading path, body)], body whitespace-collapsed.
+
+    The heading path is the chain of enclosing headings below the H1
+    (["What are closing costs?"], or ["Financing", "Appraisal"] when
+    nested), which becomes the chunk's prefix. A document with no
+    headings at all -- a PDF or a plain .txt -- yields a single section
+    with an empty path, so those keep working exactly as before apart
+    from the title prefix.
+
+    Sections with no body are dropped rather than emitted empty: a
+    heading immediately followed by a sub-heading is structure, not
+    content.
+    """
+    sections: list[tuple[list[str], str]] = []
+    path: list[str] = []
+    body: list[str] = []
+
+    def flush() -> None:
+        joined = " ".join(" ".join(body).split())
+        if joined:
+            sections.append((list(path), joined))
+        body.clear()
+
+    for line in text.splitlines():
+        match = HEADING_RE.match(line.strip())
+        if not match:
+            body.append(line)
+            continue
+        flush()
+        level = len(match.group(1))
+        if level == 1:
+            # H1 is the document title, carried separately by
+            # _document_title -- it resets the path rather than joining
+            # it, so chunks are not prefixed with it twice.
+            path.clear()
+            continue
+        # H2 occupies path[0], H3 path[1], and so on: truncate to this
+        # heading's own depth so a sibling replaces its predecessor
+        # instead of nesting under it.
+        del path[level - 2:]
+        path.append(match.group(2).strip())
+    flush()
+    return sections
+
+
+def _split_body(body: str, budget: int, overlap: int) -> list[str]:
+    """Split on word boundaries, never mid-word, with `overlap` chars of
+    trailing words repeated into the next piece."""
+    words = body.split()
+    pieces: list[str] = []
+    current: list[str] = []
+    length = 0
+    for word in words:
+        addition = len(word) + (1 if current else 0)
+        if current and length + addition > budget:
+            pieces.append(" ".join(current))
+            carried: list[str] = []
+            carried_len = 0
+            for previous in reversed(current):
+                if carried_len + len(previous) + 1 > overlap:
+                    break
+                carried.insert(0, previous)
+                carried_len += len(previous) + 1
+            current = carried
+            length = carried_len
+            addition = len(word) + (1 if current else 0)
+        current.append(word)
+        length += addition
+    if current:
+        pieces.append(" ".join(current))
+    return pieces
+
+
+def chunk_text(
+    text: str,
+    size: int = CHUNK_SIZE_CHARS,
+    overlap: int = CHUNK_OVERLAP_CHARS,
+    title: str = "",
+) -> list[str]:
+    """Structure-aware chunking: split on headings first, size-split only
+    what is still too long, and prefix every chunk with
+    "Title > Heading -- ".
+
+    The blind fixed-width slicer this replaced cut mid-word and mid-
+    sentence, so a chunk routinely opened with the tail of the previous
+    topic and buried its own heading in the middle. That diluted the
+    embedding with content about something else: on call 005 the one
+    chunk answering "what are closing costs" began "e buyer what range
+    is realistic, which avoids wasted viewings. ## What are closing
+    costs? ..." and ranked 4th against a window of 3, so the agent said
+    it had no figures. See db/ingestion/check_retrieval.py, which scores
+    this against real caller questions.
+
+    The prefix counts against `size`, so the chunk-length guarantee is
+    unchanged. `title` is optional and defaults to no prefix, which
+    keeps this callable as a pure text splitter.
+    """
+    chunks: list[str] = []
+    for path, body in split_sections(text):
+        prefix = " > ".join(([title] if title else []) + path)
+        prefix = f"{prefix} -- " if prefix else ""
+        budget = max(size - len(prefix), overlap + 1)
+        chunks.extend(prefix + piece for piece in _split_body(body, budget, overlap))
     return chunks
 
 
@@ -78,7 +188,7 @@ async def ingest_directory(
 
     for path in files:
         text = extract_text(path)
-        chunks = chunk_text(text)
+        chunks = chunk_text(text, title=_document_title(text, path.stem))
         if not chunks:
             print(f"  {path.name}: no extractable text, skipping")
             continue

@@ -30,6 +30,28 @@ def _ingestion_helpers():
     return module
 
 
+def chunks_for_upload(path: Path, original_filename: str | None) -> list[str]:
+    """Chunk an uploaded document exactly the way db/ingestion does.
+
+    Separate from ingest_document so it can be tested without a real
+    embedding provider or database -- the chunking is the part of this
+    path most likely to silently diverge from the seeded corpus, and
+    nothing else here would notice if it did.
+
+    `original_filename` matters: `path` is always a temp file called
+    "document.<ext>", so titling from it would label every tenant's
+    documents "Document". The title is what chunk_text prefixes onto
+    every chunk, and that prefix is what lets a document whose body
+    never names its market still compete against one that names it
+    constantly -- rank 5 versus rank 1, measured in
+    db/ingestion/check_retrieval.py.
+    """
+    helpers = _ingestion_helpers()
+    text = helpers.extract_text(path)
+    title = helpers._document_title(text, Path(original_filename or "document").stem)
+    return helpers.chunk_text(text, title=title)
+
+
 async def ingest_document(
     tenant_id: str,
     upload: UploadFile,
@@ -49,11 +71,10 @@ async def ingest_document(
     if len(contents) > MAX_DOCUMENT_BYTES:
         raise HTTPException(status_code=413, detail="Document exceeds the 10 MiB limit")
 
-    helpers = _ingestion_helpers()
     with tempfile.TemporaryDirectory() as temp_dir:
         temp_path = Path(temp_dir) / f"document{suffix}"
         temp_path.write_bytes(contents)
-        chunks = helpers.chunk_text(helpers.extract_text(temp_path))
+        chunks = chunks_for_upload(temp_path, upload.filename)
     if not chunks:
         raise HTTPException(status_code=422, detail="Document contains no extractable text")
 
@@ -77,6 +98,7 @@ async def ingest_document(
                     raise HTTPException(status_code=404, detail="Property not found")
 
     client = genai.Client(api_key=os.environ["GEMINI_API_KEY"])
+    helpers = _ingestion_helpers()
     try:
         embeddings = await asyncio.to_thread(helpers.embed_chunks, client, chunks)
     except APIError as exc:

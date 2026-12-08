@@ -33,7 +33,8 @@ def orchestrator():
     return orch
 
 
-def test_speech_start_during_agent_playback_clears_queue(orchestrator):
+@pytest.mark.asyncio
+async def test_speech_start_during_agent_playback_clears_queue(orchestrator):
     orchestrator._agent_speaking = True
 
     orchestrator._handle_predictive_speech_start()
@@ -50,7 +51,8 @@ def test_speech_start_while_agent_silent_does_not_clear_queue(orchestrator):
     orchestrator._publish_source.clear_queue.assert_not_called()
 
 
-def test_only_first_speech_start_in_a_burst_clears_queue(orchestrator):
+@pytest.mark.asyncio
+async def test_only_first_speech_start_in_a_burst_clears_queue(orchestrator):
     # A real caller utterance can span many 32ms VAD windows; only the
     # first should register as the interruption trigger.
     orchestrator._agent_speaking = True
@@ -68,7 +70,8 @@ def test_only_first_speech_start_in_a_burst_clears_queue(orchestrator):
 # accumulating, or lose it entirely.
 
 
-def test_barge_in_flushes_agent_buffer_as_interrupted(orchestrator):
+@pytest.mark.asyncio
+async def test_barge_in_flushes_agent_buffer_as_interrupted(orchestrator):
     orchestrator._agent_speaking = True
     orchestrator._transcript_buffer["agent"] = "This house has four bed"
 
@@ -78,7 +81,8 @@ def test_barge_in_flushes_agent_buffer_as_interrupted(orchestrator):
     assert orchestrator._transcript_buffer["agent"] == ""
 
 
-def test_barge_in_with_empty_buffer_is_a_noop(orchestrator):
+@pytest.mark.asyncio
+async def test_barge_in_with_empty_buffer_is_a_noop(orchestrator):
     orchestrator._agent_speaking = True
     assert orchestrator._transcript_buffer["agent"] == ""
 
@@ -87,7 +91,8 @@ def test_barge_in_with_empty_buffer_is_a_noop(orchestrator):
     assert orchestrator._transcript_lines == []
 
 
-def test_later_chunks_after_barge_in_do_not_bleed_into_the_interrupted_line(orchestrator):
+@pytest.mark.asyncio
+async def test_later_chunks_after_barge_in_do_not_bleed_into_the_interrupted_line(orchestrator):
     from gemini_live_client import TranscriptChunk
 
     orchestrator._agent_speaking = True
@@ -141,7 +146,8 @@ async def test_barge_in_pushes_to_conversation_context_when_configured():
     assert orch._conversation_lines[0].interrupted is True
 
 
-def test_no_conversation_context_configured_does_not_error(orchestrator):
+@pytest.mark.asyncio
+async def test_no_conversation_context_configured_does_not_error(orchestrator):
     # Default fixture has conversation_context=None -- must not try to push.
     orchestrator._agent_speaking = True
     orchestrator._transcript_buffer["agent"] = "no crash please"

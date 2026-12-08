@@ -94,6 +94,18 @@ POST /tools/call
 POST /tools/call
   {"name": "check_calendar_slots", "args": {"earliest": "2026-09-08T09:00:00", "search_days": 7}, "tenant_id": "default"}
   -> {"name": "check_calendar_slots", "result": {"available_slots": [{"start": "...", "end": "..."}, ...]}}
+
+  # When the caller names a time, pass it as preferred_start instead of
+  # earliest: the result then says whether that exact time is free and
+  # why not, and offers ranked alternatives rather than just the next
+  # thing after it.
+  {"name": "check_calendar_slots", "args": {"preferred_start": "2026-12-17T14:00:00"}, "tenant_id": "default"}
+  -> {"result": {"requested": {"start": "...", "end": "...", "available": false, "reason": "already_booked"},
+                 "available_slots": [{"start": "...", "end": "..."}, ...]}}
+
+  # reason is one of: already_booked, outside_hours, closed_that_day,
+  # too_soon, in_the_past. They are different sentences to say to a
+  # caller, and an agent that only knows "no" says the wrong one.
   -- PROP-403: up to 3 open slots (business hours minus Google Calendar
   -- freebusy) via ../scheduling/calendar_client.py.
 

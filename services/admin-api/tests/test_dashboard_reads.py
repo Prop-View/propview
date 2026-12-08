@@ -223,6 +223,21 @@ def test_get_call_detail_reads_turns_tools_and_analytics(dashboard_client):
     assert response.json()["analytics"]["outcome"] == "booked"
 
 
+def test_call_detail_always_carries_compliance_events(dashboard_client):
+    """Present even when empty, and that is the point.
+
+    An absent key reads as "compliance was not checked on this call".
+    An empty list says "checked, nothing flagged" -- which is the
+    answer a broker is actually asking for most of the time.
+    """
+    client, tenant_id, ids = dashboard_client
+
+    response = client.get(f"/admin/tenants/{tenant_id}/calls/{ids['call_id']}")
+
+    assert response.status_code == 200
+    assert response.json()["compliance_events"] == []
+
+
 def test_dashboard_stats_returns_tenant_metrics(dashboard_client):
     client, tenant_id, _ = dashboard_client
 

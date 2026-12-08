@@ -1,7 +1,7 @@
 """
 PROP-602: Tenant Admin API tests against real Postgres.
 
-Run: DATABASE_URL=postgresql://propview_app:devpassword@localhost/propview_dev \
+Run: DATABASE_URL=postgresql://propview_app:devpassword@localhost:5433/propview_dev \
      ENCRYPTION_KEY=<fernet key> python -m pytest tests/ -v
 """
 
@@ -11,7 +11,7 @@ import uuid
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
-os.environ.setdefault("DATABASE_URL", "postgresql://propview_app:devpassword@localhost/propview_dev")
+os.environ.setdefault("DATABASE_URL", "postgresql://propview_app:devpassword@localhost:5433/propview_dev")
 os.environ.setdefault("ENCRYPTION_KEY", "FG6ZzLBZnosF1kPSMHKpkDwpdPrinkzVBQ5I9CdMHEE=")  # test-only key
 os.environ.setdefault("PLATFORM_OPERATOR_TOKEN", "test-platform-token")
 # High enough that this file's own functional tests (which all share
@@ -205,7 +205,12 @@ def test_tenant_operational_settings_roundtrip(client):
 
     get_resp = client.get(f"/admin/tenants/{TEST_TENANT}/settings")
     assert get_resp.status_code == 200
-    assert get_resp.json() == settings
+    # PUT is partial, GET returns every operational setting -- so assert
+    # that what was sent round-trips, not that GET returns exactly and only
+    # those keys. Equality here broke the moment booking_hours (018) was
+    # added, even though nothing about this test's subject had changed.
+    assert get_resp.json().items() >= settings.items()
+    assert get_resp.json()["booking_hours"] is None
 
 
 def test_tenant_operational_settings_validate_timezone_and_hours(client):

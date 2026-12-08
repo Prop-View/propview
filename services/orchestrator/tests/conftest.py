@@ -48,3 +48,10 @@ def reset_database_pool():
     # The lock caches the loop it was first awaited on, so a fresh pool on a
     # fresh loop still fails against a stale lock without this.
     db._pool_lock = asyncio.Lock()
+
+
+def pytest_configure(config):
+    config.addinivalue_line(
+        "markers",
+        "real_clips: load the genuinely bundled filler WAVs instead of the fake clip fixture",
+    )

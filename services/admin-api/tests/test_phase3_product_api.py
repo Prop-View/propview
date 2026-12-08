@@ -48,6 +48,7 @@ async def _cleanup_tenant(tenant_id: str) -> None:
         await conn.execute("DELETE FROM audit_log WHERE tenant_id = $1", tenant_id)
         await conn.execute("DELETE FROM email_outbox WHERE tenant_id = $1", tenant_id)
         await conn.execute("DELETE FROM tenant_webhooks WHERE tenant_id = $1", tenant_id)
+        await conn.execute("DELETE FROM localities WHERE tenant_id = $1", tenant_id)
         await conn.execute("DELETE FROM account_users WHERE tenant_id = $1", tenant_id)
         await conn.execute("DELETE FROM tenant_settings WHERE tenant_id = $1", tenant_id)
         await conn.execute("DELETE FROM interactions WHERE tenant_id = $1", tenant_id)
@@ -779,3 +780,97 @@ def test_broker_transfer_number_cannot_be_an_inbound_agent_number(api, monkeypat
             json={"phone_number": inbound_number},
             headers=platform_headers,
         )
+
+
+def test_uploaded_documents_are_chunked_like_the_seeded_corpus(tmp_path):
+    """A tenant's own upload must get the same structure-aware chunking
+    and the same "Title > Heading -- " prefix the seeded knowledge base
+    gets. This path reuses db/ingestion's helpers but called them
+    without a title at first, which would have left every uploaded
+    document on the old behaviour while the seed corpus had the fix --
+    invisible until a caller asked a question it could not answer."""
+    from knowledge_upload import chunks_for_upload
+
+    document = tmp_path / "document.md"
+    document.write_text(
+        "# Oklahoma buyer guide\n\n## What are closing costs?\n\n"
+        "Lender fees and title insurance, commonly two to five percent.\n",
+        encoding="utf-8",
+    )
+
+    chunks = chunks_for_upload(document, "oklahoma-buyer-guide.md")
+
+    assert len(chunks) == 1
+    # The H1 wins over the filename, and the section heading travels
+    # with the text that answers it.
+    assert chunks[0].startswith("Oklahoma buyer guide > What are closing costs? -- ")
+
+
+def test_uploaded_document_title_falls_back_to_the_real_filename(tmp_path):
+    """Not the temp file's name. `document.md` is what this path always
+    writes to disk, so a fallback taken from it would title every
+    tenant's untitled documents identically."""
+    from knowledge_upload import chunks_for_upload
+
+    document = tmp_path / "document.md"
+    document.write_text("No headings, just prose about the brokerage.\n", encoding="utf-8")
+
+    chunks = chunks_for_upload(document, "austin-brochure.md")
+
+    assert chunks[0].startswith("Austin brochure -- ")
+
+
+def test_agency_can_manage_its_own_locality_notes(api, monkeypatch):
+    """The realtor's path, not ours.
+
+    seed_localities.py is a developer script with a hardcoded list; an
+    agency opening in a new market cannot run it. Without these
+    endpoints the agent would stay silent about every city we did not
+    think of at build time, forever.
+    """
+    client, tenants = api
+    tenant_id, owner_token, _ = _signup_and_login(client, tenants, monkeypatch)
+    client.headers["Authorization"] = f"Bearer {owner_token}"
+
+    created = client.put(
+        f"/admin/tenants/{tenant_id}/localities/Tulsa",
+        json={"state": "OK", "notes": "Tulsa sits on the Arkansas River and has one of the largest collections of art deco architecture in the country."},
+    )
+    assert created.status_code == 200, created.text
+
+    listed = client.get(f"/admin/tenants/{tenant_id}/localities")
+    assert [item["city"] for item in listed.json()["items"]] == ["Tulsa"]
+
+    # Editing replaces rather than appends -- there is exactly one note
+    # per city, and a stale second copy would be a coin flip at call time.
+    edited = client.put(
+        f"/admin/tenants/{tenant_id}/localities/Tulsa",
+        json={"state": "OK", "notes": "Tulsa is on the Arkansas River, and Route 66 runs right through it."},
+    )
+    assert edited.status_code == 200
+    items = client.get(f"/admin/tenants/{tenant_id}/localities").json()["items"]
+    assert len(items) == 1
+    assert "Route 66" in items[0]["notes"]
+
+    assert client.delete(f"/admin/tenants/{tenant_id}/localities/Tulsa").status_code == 200
+    assert client.get(f"/admin/tenants/{tenant_id}/localities").json()["items"] == []
+
+
+def test_agency_cannot_save_a_note_that_ranks_the_neighbourhood(api, monkeypatch):
+    """The guard has to live where the agency writes, not only in the seed
+    script. "Great schools" and "safe" are the textbook Fair Housing
+    steering proxies, and an agency writing them in good faith would put
+    them in the agent's mouth on every call about that city.
+    """
+    client, tenants = api
+    tenant_id, owner_token, _ = _signup_and_login(client, tenants, monkeypatch)
+    client.headers["Authorization"] = f"Bearer {owner_token}"
+
+    refused = client.put(
+        f"/admin/tenants/{tenant_id}/localities/Plano",
+        json={"notes": "Plano is a really safe area with great schools, perfect for families."},
+    )
+    assert refused.status_code == 422
+    # The offending words are named, or the agency is left guessing.
+    assert "safe" in refused.text
+    assert client.get(f"/admin/tenants/{tenant_id}/localities").json()["items"] == []

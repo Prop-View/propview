@@ -20,7 +20,7 @@ import httpx
 
 API_BASE = os.environ.get("API_URL", "http://localhost:8001")
 DATABASE_URL = os.environ.get(
-    "DATABASE_URL", "postgresql://propview_app:devpassword@localhost/propview_dev"
+    "DATABASE_URL", "postgresql://propview_app:devpassword@localhost:5433/propview_dev"
 )
 PLATFORM_TOKEN = os.environ["PLATFORM_OPERATOR_TOKEN"]
 TENANT_ID = os.environ.get("TENANT_ID", "sunrise-realty")

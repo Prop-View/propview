@@ -51,7 +51,7 @@ from orchestrator import CallOrchestrator, build_gemini_tools  # noqa: E402
 from session_store import SessionStore  # noqa: E402
 from system_prompt import build_system_prompt  # noqa: E402
 from tool_client import ToolRouterClient  # noqa: E402
-from vap_processor import SpeechActivityDetector  # noqa: E402
+from vap_processor import DEFAULT_MIN_SPEECH_DURATION_MS, SpeechActivityDetector  # noqa: E402
 from tenant_settings import get_tenant_call_settings  # noqa: E402
 
 sys.path.append(str(Path(__file__).resolve().parent.parent / "scheduling"))
@@ -67,6 +67,16 @@ TOOL_ROUTER_URL = os.environ.get("TOOL_ROUTER_URL", "http://localhost:8000")
 DATABASE_URL = os.environ.get("DATABASE_URL")  # optional -- transcript saving skipped if unset
 AGENCY_NAME = os.environ.get("AGENCY_NAME", "our brokerage")
 ENABLE_PREDICTIVE_BARGE_IN = os.environ.get("ENABLE_PREDICTIVE_BARGE_IN", "true").lower() != "false"
+# How long caller speech must persist before it counts as a barge-in.
+# Raise it if the agent is still being cut off by room noise; lower it
+# only with a real call to show the false positives have not returned.
+# See vap_processor.DEFAULT_MIN_SPEECH_DURATION_MS for the full reasoning.
+VAP_MIN_SPEECH_MS = int(os.environ.get("VAP_MIN_SPEECH_MS", DEFAULT_MIN_SPEECH_DURATION_MS))
+# Off by default: the deterministic Fair Housing filter has never run
+# against real caller audio, so it logs its matches rather than cutting
+# the agent off. Set FAIR_HOUSING_ENFORCE=true once a real call's
+# shadow-mode log shows it matching the right things.
+FAIR_HOUSING_ENFORCE = os.environ.get("FAIR_HOUSING_ENFORCE", "").strip().lower() in {"1", "true", "yes"}
 # PROP-501/502 -- all three unset skips the cascaded fallback entirely (a
 # session error/latency spike just ends the call, as it did before this existed).
 DEEPGRAM_API_KEY = os.environ.get("DEEPGRAM_API_KEY")
@@ -76,7 +86,7 @@ CARTESIA_VOICE_ID = os.environ.get("CARTESIA_VOICE_ID")
 FALLBACK_LATENCY_THRESHOLD_MS = float(os.environ.get("FALLBACK_LATENCY_THRESHOLD_MS", "1200"))
 
 
-def _build_fallback_session_factory(agency_name: str, greeting: str):
+def _build_fallback_session_factory(agency_name: str, greeting: str, time_zone: str):
     """None if the fallback isn't fully configured. Deliberately imports
     CascadedFallbackSession lazily, inside here -- so a deployment that
     never sets these env vars doesn't need deepgram-sdk/openai/cartesia
@@ -98,7 +108,7 @@ def _build_fallback_session_factory(agency_name: str, greeting: str):
             openai_api_key=OPENAI_API_KEY,
             cartesia_api_key=CARTESIA_API_KEY,
             cartesia_voice_id=CARTESIA_VOICE_ID,
-            system_prompt=build_system_prompt(agency_name, greeting=greeting),
+            system_prompt=build_system_prompt(agency_name, greeting=greeting, time_zone=time_zone),
         )
         await session.__aenter__()
         return session
@@ -180,17 +190,29 @@ async def _run_orchestrator_on_room(room: rtc.Room, tenant_id: str) -> None:
         if tenant_settings.broker_transfer_number
         else None
     )
-    fallback_session_factory = _build_fallback_session_factory(agency_name, tenant_settings.greeting)
+    fallback_session_factory = _build_fallback_session_factory(
+        agency_name, tenant_settings.greeting, tenant_settings.time_zone
+    )
     health_monitor = HealthMonitor(latency_threshold_ms=FALLBACK_LATENCY_THRESHOLD_MS) if fallback_session_factory else None
 
     async with _create_gemini_session(
-        system_instruction=build_system_prompt(agency_name, greeting=tenant_settings.greeting),
+        # The tenant's zone, not the server's: the prompt renders the
+        # current time in it so the agent can resolve "tomorrow" and "in
+        # half an hour" instead of guessing (it guessed six hours wrong
+        # on the 2026-12-08 test call).
+        system_instruction=build_system_prompt(
+            agency_name, greeting=tenant_settings.greeting, time_zone=tenant_settings.time_zone
+        ),
         tools=gemini_tools,
         voice_name=tenant_settings.voice_name,
     ) as gemini_session:
         # One detector per call -- its VADIterator carries hysteresis state
         # across audio windows, so it must not be shared between calls.
-        vad_detector = SpeechActivityDetector() if ENABLE_PREDICTIVE_BARGE_IN else None
+        vad_detector = (
+            SpeechActivityDetector(min_speech_duration_ms=VAP_MIN_SPEECH_MS)
+            if ENABLE_PREDICTIVE_BARGE_IN
+            else None
+        )
         orchestrator = CallOrchestrator(
             room=room,
             gemini_session=gemini_session,
@@ -203,6 +225,7 @@ async def _run_orchestrator_on_room(room: rtc.Room, tenant_id: str) -> None:
             broker_phone_number=tenant_settings.broker_transfer_number,
             sms_sender_number=tenant_settings.sms_sender_number,
             health_monitor=health_monitor,
+            fair_housing_enforce=FAIR_HOUSING_ENFORCE,
             fallback_session_factory=fallback_session_factory,
             conversation_context=conversation_context,
         )
