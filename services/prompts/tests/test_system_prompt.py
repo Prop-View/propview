@@ -114,3 +114,54 @@ def test_prompt_requires_a_fresh_search_when_filters_change():
     prompt = build_system_prompt()
     assert "call search_properties again" in prompt
     assert 'never say "let me check" without actually making the call' in prompt
+
+
+def test_booking_guidance_names_every_unavailability_reason():
+    """check_calendar_slots returns a reason precisely so the agent can
+    say the right sentence. A reason the prompt never mentions is a
+    field the model has no instruction to use -- the same shape as
+    search_knowledge_base being declared but unmentioned (CLAUDE.md
+    s27), which made it dead in practice."""
+    prompt = build_system_prompt()
+    for reason in ("already_booked", "outside_hours", "closed_that_day", "too_soon", "in_the_past"):
+        assert reason in prompt, reason
+
+
+def test_booking_guidance_tells_the_agent_to_use_preferred_start():
+    """A named time passed as `earliest` searches *from* it and silently
+    answers a different question: the caller asked about 2 o'clock and
+    would hear about 2:30."""
+    prompt = build_system_prompt()
+    assert "pass it as preferred_start" in prompt
+
+
+def test_booking_offers_are_capped_and_varied():
+    """A voice that recites six times sounds like a search result. Two
+    offers, and the second different in kind, is the whole point of the
+    ranking find_alternatives does."""
+    prompt = build_system_prompt()
+    assert "Never read out a list of times" in prompt
+    assert "Offer at most two" in prompt
+
+
+def test_booking_forbids_inventing_a_time():
+    """The scheduling counterpart of the no-fabrication rule that
+    localities exist to satisfy: a time the agent reasoned must be free
+    is exactly as wrong as a landmark it invented, and worse, because a
+    caller will act on it."""
+    prompt = build_system_prompt()
+    assert "Only ever say a time the tool gave you" in prompt
+
+
+def test_booking_has_a_callback_fallback():
+    """Without this the agent offers a fourth slot, then a fifth. One
+    real callback is worth more than another rejected time."""
+    prompt = build_system_prompt()
+    assert "let me have an agent call you" in prompt
+
+
+def test_booking_requires_the_exact_slot_the_tool_returned():
+    """book_site_visit re-checks under a lock against the start it is
+    given; a retyped time can miss by the minutes that matter."""
+    prompt = build_system_prompt()
+    assert "exact start and end the tool returned" in prompt
