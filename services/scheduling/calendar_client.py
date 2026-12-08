@@ -36,6 +36,9 @@ DEFAULT_BUSINESS_HOURS = (9, 17)  # 9am-5pm, tenant-local time (see book_appoint
 DEFAULT_SLOT_MINUTES = 30
 GOOGLE_TOKEN_URI = "https://oauth2.googleapis.com/token"
 
+# Monday-first, matching datetime.weekday() (Monday == 0).
+WEEKDAY_KEYS = ("mon", "tue", "wed", "thu", "fri", "sat", "sun")
+
 
 @dataclass
 class TimeSlot:
@@ -46,6 +49,53 @@ class TimeSlot:
         return {"start": self.start.isoformat(), "end": self.end.isoformat()}
 
 
+@dataclass(frozen=True)
+class WeeklyHours:
+    """Bookable window per weekday, in the tenant's own time zone.
+
+    `days` maps a WEEKDAY_KEYS entry to an (start_hour, end_hour) pair, or
+    to None for a day the agent does not take visits. A key that is absent
+    is closed as well, so a tenant can configure only the days they work.
+
+    Deliberately one window per day -- see 018_booking_hours.sql for why
+    split shifts are out of scope and what adding them would cost.
+    """
+
+    days: dict[str, tuple[int, int] | None]
+
+    @classmethod
+    def uniform(cls, start_hour: int, end_hour: int) -> "WeeklyHours":
+        """The pre-018 behaviour: the same window every day, Sunday included.
+        This is what a tenant with no booking_hours configured still gets."""
+        return cls({key: (start_hour, end_hour) for key in WEEKDAY_KEYS})
+
+    @classmethod
+    def from_config(cls, config: dict | None) -> "WeeklyHours | None":
+        """Builds from tenant_settings.booking_hours. None in, None out, so
+        the caller can tell "not configured" from "configured as closed"."""
+        if not config:
+            return None
+        days: dict[str, tuple[int, int] | None] = {}
+        for key in WEEKDAY_KEYS:
+            window = config.get(key)
+            if not window:
+                days[key] = None
+                continue
+            days[key] = (int(window["start"]), int(window["end"]))
+        return cls(days)
+
+    def window_for(self, moment: datetime) -> tuple[int, int] | None:
+        """The (start, end) hours bookable on this datetime's weekday, or
+        None if the agent is closed that day."""
+        return self.days.get(WEEKDAY_KEYS[moment.weekday()])
+
+    @property
+    def has_any_open_day(self) -> bool:
+        """False means every day is closed -- a search would otherwise walk
+        the entire window one day at a time and return nothing."""
+        return any(window is not None for window in self.days.values())
+
+
 class GoogleCalendarClient:
     def __init__(
         self,
@@ -53,6 +103,7 @@ class GoogleCalendarClient:
         calendar_id: str = "primary",
         time_zone: str = "UTC",
         business_hours: tuple[int, int] = DEFAULT_BUSINESS_HOURS,
+        weekly_hours: "WeeklyHours | None" = None,
     ):
         """`credentials_dict` -- the decrypted JSON blob from
         tenant_settings (see module docstring). Missing required keys
@@ -68,6 +119,11 @@ class GoogleCalendarClient:
         self._calendar_id = calendar_id
         self.time_zone = ZoneInfo(time_zone)
         self.business_hours = business_hours
+        # weekly_hours wins when present; otherwise the flat pair is
+        # expanded to every day, which is exactly the pre-018 behaviour.
+        # Resolved once here so find_open_slots never has to care which
+        # of the two a tenant actually configured.
+        self.weekly_hours = weekly_hours or WeeklyHours.uniform(*business_hours)
         self._service = build("calendar", "v3", credentials=self._creds, cache_discovery=False)
 
     def normalize_datetime(self, value: datetime) -> datetime:
@@ -99,32 +155,58 @@ class GoogleCalendarClient:
         business_hours: tuple[int, int] | None = None,
         max_results: int = 3,
     ) -> list[TimeSlot]:
-        """Candidate slots at `duration_minutes` granularity within
-        business hours, minus whatever Google's freebusy API reports as
-        busy. Returns at most `max_results` -- the plan's demo scenario
-        wants "the next 3 available slots," not an exhaustive list."""
+        """Candidate slots at `duration_minutes` granularity within the
+        tenant's bookable hours, minus whatever Google's freebusy API
+        reports as busy. Returns at most `max_results` -- the plan's demo
+        scenario wants "the next 3 available slots," not an exhaustive list.
+
+        `business_hours` overrides the configured schedule with one flat
+        window applied to every day; it exists for callers that want to
+        search a specific range regardless of configuration (and for the
+        pre-018 call shape). Normal use leaves it None and gets the
+        tenant's per-weekday schedule.
+        """
         time_min = self.normalize_datetime(time_min)
         time_max = self.normalize_datetime(time_max)
+        schedule = WeeklyHours.uniform(*business_hours) if business_hours else self.weekly_hours
+
+        # A tenant whose every day is closed would otherwise send the loop
+        # below walking the whole window one day at a time to return [].
+        # Same answer, no Google round trip and no wasted iterations.
+        if not schedule.has_any_open_day:
+            return []
+
         busy = await asyncio.to_thread(self._list_busy_slots_sync, time_min, time_max)
 
         open_slots: list[TimeSlot] = []
         cursor = time_min
         duration = timedelta(minutes=duration_minutes)
-        start_hour, end_hour = business_hours or self.business_hours
+
+        def next_day_start(moment: datetime) -> datetime:
+            """Midnight tomorrow. The loop re-resolves the window from
+            there, because tomorrow may open at a different hour -- or not
+            at all -- which is the whole point of a per-weekday schedule."""
+            return (moment + timedelta(days=1)).replace(hour=0, minute=0, second=0, microsecond=0)
+
         while cursor < time_max and len(open_slots) < max_results:
+            window = schedule.window_for(cursor)
+            if window is None:  # closed this weekday
+                cursor = next_day_start(cursor)
+                continue
+            start_hour, end_hour = window
+
             if cursor.hour < start_hour:
                 cursor = cursor.replace(hour=start_hour, minute=0, second=0, microsecond=0)
                 continue
             if cursor.hour >= end_hour:
-                # Jump to the next day's business-hours start rather than
-                # stepping one slot at a time through the night.
-                next_day = (cursor + timedelta(days=1)).replace(hour=start_hour, minute=0, second=0, microsecond=0)
-                cursor = next_day
+                cursor = next_day_start(cursor)
                 continue
 
             candidate = TimeSlot(cursor, cursor + duration)
+            # A slot must finish inside the same day's window, so a 30-minute
+            # visit cannot start at 16:45 against a 17:00 close.
             if candidate.end.hour > end_hour or (candidate.end.hour == end_hour and candidate.end.minute > 0):
-                cursor = (cursor + timedelta(days=1)).replace(hour=start_hour, minute=0, second=0, microsecond=0)
+                cursor = next_day_start(cursor)
                 continue
 
             overlaps = any(candidate.start < b.end and candidate.end > b.start for b in busy)

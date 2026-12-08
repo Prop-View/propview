@@ -25,7 +25,7 @@ sys.path.append(str(Path(__file__).resolve().parent.parent.parent / "admin-api")
 from crypto import decrypt  # noqa: E402
 
 sys.path.append(str(Path(__file__).resolve().parent.parent.parent / "scheduling"))
-from calendar_client import GoogleCalendarClient  # noqa: E402
+from calendar_client import GoogleCalendarClient, WeeklyHours  # noqa: E402
 
 
 class CalendarNotConfiguredError(ValueError):
@@ -64,4 +64,5 @@ async def get_calendar_client(connection: asyncpg.Connection, tenant_id: str) ->
         credentials_dict,
         time_zone=settings.time_zone,
         business_hours=settings.business_hours,
+        weekly_hours=WeeklyHours.from_config(settings.booking_hours),
     )

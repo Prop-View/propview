@@ -205,7 +205,12 @@ def test_tenant_operational_settings_roundtrip(client):
 
     get_resp = client.get(f"/admin/tenants/{TEST_TENANT}/settings")
     assert get_resp.status_code == 200
-    assert get_resp.json() == settings
+    # PUT is partial, GET returns every operational setting -- so assert
+    # that what was sent round-trips, not that GET returns exactly and only
+    # those keys. Equality here broke the moment booking_hours (018) was
+    # added, even though nothing about this test's subject had changed.
+    assert get_resp.json().items() >= settings.items()
+    assert get_resp.json()["booking_hours"] is None
 
 
 def test_tenant_operational_settings_validate_timezone_and_hours(client):

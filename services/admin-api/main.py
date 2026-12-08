@@ -30,7 +30,7 @@ load_dotenv()  # real gap found 2026-09-09: this was never called here --
 from fastapi import Depends, FastAPI, File, Form, HTTPException, Query, UploadFile  # noqa: E402
 from fastapi.middleware.cors import CORSMiddleware  # noqa: E402
 from fastapi.responses import JSONResponse, StreamingResponse  # noqa: E402
-from pydantic import BaseModel, Field, ValidationError  # noqa: E402
+from pydantic import BaseModel, Field, ValidationError, field_validator  # noqa: E402
 from redis.exceptions import RedisError  # noqa: E402
 
 from accounts import router as accounts_router  # noqa: E402
@@ -50,6 +50,15 @@ from crypto import decrypt, encrypt  # noqa: E402
 from db import close_pool, get_pool, tenant_connection  # noqa: E402
 from knowledge_upload import ingest_document  # noqa: E402
 from locality_notes import validate_locality_note  # noqa: E402
+
+# Mirrors scheduling/calendar_client.py's WEEKDAY_KEYS. Deliberately
+# duplicated rather than imported: reaching calendar_client would pull
+# googleapiclient/google-auth into admin-api's dependency set for one
+# tuple, and section 16's rule means declaring them in this service's
+# requirements too. Same call as the Fair Housing sentence in section 28
+# -- runtime coupling rejected, drift caught by a test instead
+# (tests/test_phase4_booking_hours.py::test_weekday_keys_match_scheduling).
+WEEKDAY_KEYS = ("mon", "tue", "wed", "thu", "fri", "sat", "sun")
 from rate_limit import (  # noqa: E402
     DASHBOARD_LIMIT,
     DEFAULT_LIMIT,
@@ -153,8 +162,56 @@ class TenantOperationalSettingsRequest(BaseModel):
     time_zone: str | None = Field(default=None, min_length=1, max_length=100)
     business_hours_start_hour: int | None = Field(default=None, ge=0, le=23)
     business_hours_end_hour: int | None = Field(default=None, ge=1, le=24)
+    booking_hours: dict | None = Field(default=None)
     voice_name: str | None = Field(default=None, min_length=1, max_length=80)
     greeting: str | None = Field(default=None, min_length=1, max_length=500)
+
+    @field_validator("time_zone")
+    @classmethod
+    def validate_time_zone(cls, value: str | None) -> str | None:
+        """The PUT handler below already rejects an unknown zone, but it
+        catches only ZoneInfoNotFoundError. ZoneInfo also raises a plain
+        ValueError for a malformed key -- '/absolute' and 'America/../etc'
+        both do -- which escapes that handler as a 500 rather than a 422.
+        Catching both here closes that branch, and does it at the model so
+        the rule travels with the field."""
+        if value is None:
+            return None
+        try:
+            ZoneInfo(value)
+        except (ZoneInfoNotFoundError, ValueError) as exc:
+            raise ValueError(
+                f"{value!r} is not a known IANA time zone (e.g. 'America/Chicago')"
+            ) from exc
+        return value
+
+    @field_validator("booking_hours")
+    @classmethod
+    def validate_booking_hours(cls, value: dict | None) -> dict | None:
+        """Per-weekday bookable windows -- see 018_booking_hours.sql.
+        Validated here rather than at read time because a malformed
+        schedule that reaches tool-router surfaces as a failed booking
+        mid-call, which is the worst possible moment to discover it."""
+        if value is None:
+            return None
+        unknown = set(value) - set(WEEKDAY_KEYS)
+        if unknown:
+            raise ValueError(
+                f"unknown weekday key(s) {sorted(unknown)}; expected any of {list(WEEKDAY_KEYS)}"
+            )
+        for day, window in value.items():
+            if window is None:  # explicitly closed
+                continue
+            if not isinstance(window, dict) or set(window) != {"start", "end"}:
+                raise ValueError(f"{day!r} must be null or an object with exactly 'start' and 'end'")
+            start, end = window["start"], window["end"]
+            if not isinstance(start, int) or not isinstance(end, int) or isinstance(start, bool) or isinstance(end, bool):
+                raise ValueError(f"{day!r} start and end must be whole-hour integers")
+            if not 0 <= start <= 23 or not 1 <= end <= 24:
+                raise ValueError(f"{day!r} start must be 0-23 and end 1-24")
+            if start >= end:
+                raise ValueError(f"{day!r} start ({start}) must be before end ({end})")
+        return value
 
 
 class LeadUpdateRequest(BaseModel):
@@ -820,6 +877,7 @@ OPERATIONAL_SETTING_COLUMNS = (
     "time_zone",
     "business_hours_start_hour",
     "business_hours_end_hour",
+    "booking_hours",
     "voice_name",
     "greeting",
 )
@@ -835,10 +893,19 @@ async def get_tenant_operational_settings(tenant_id: str):
             f"SELECT {', '.join(OPERATIONAL_SETTING_COLUMNS)} FROM tenant_settings WHERE tenant_id = $1",
             tenant_id,
         )
-    return {
+    settings = {
         column: row[column] if row else None
         for column in OPERATIONAL_SETTING_COLUMNS
     }
+    # asyncpg hands JSONB back as a str. Returning it raw would make this
+    # endpoint emit a JSON-encoded string where the PUT accepts an object,
+    # so a client could not round-trip its own settings.
+    if isinstance(settings.get("booking_hours"), str):
+        try:
+            settings["booking_hours"] = json.loads(settings["booking_hours"])
+        except ValueError:
+            settings["booking_hours"] = None
+    return settings
 
 
 @app.put(
@@ -907,6 +974,13 @@ async def set_tenant_operational_settings(
                 status_code=422,
                 detail="Business hours must be set or cleared as a valid start/end pair",
             )
+
+        # asyncpg registers no dict -> jsonb codec by default, so binding a
+        # dict to this column raises DataError. Serialize before binding;
+        # an explicit null stays null so a tenant can clear the schedule
+        # and fall back to the flat business-hours pair.
+        if updates.get("booking_hours") is not None:
+            updates["booking_hours"] = json.dumps(updates["booking_hours"])
 
         columns = list(updates)
         values = [tenant_id, *(updates[column] for column in columns)]
