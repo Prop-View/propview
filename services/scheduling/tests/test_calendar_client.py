@@ -60,6 +60,27 @@ async def test_find_open_slots_skips_busy_ranges():
 
 
 @pytest.mark.asyncio
+async def test_busy_ranges_with_a_z_suffix_are_parsed():
+    """Google returns UTC as a trailing Z. fromisoformat only accepts
+    that from Python 3.11, and this project supports 3.10 -- where every
+    availability check raised the moment the calendar held one real
+    event. Found live, not here: an empty busy list never reaches the
+    parser, so a calendar with no events looked perfectly healthy."""
+    day = datetime(2026, 9, 8, 0, 0)
+    client = _make_client([(f"{day.date()}T15:00:00Z", f"{day.date()}T16:00:00Z")])
+
+    slots = await client.find_open_slots(
+        time_min=day.replace(hour=9),
+        time_max=day.replace(hour=17),
+        duration_minutes=30,
+        max_results=20,
+        min_notice_minutes=0,
+    )
+
+    assert slots, "the Z-suffixed busy range should parse, not raise"
+
+
+@pytest.mark.asyncio
 async def test_find_open_slots_respects_business_hours():
     day = datetime(2026, 9, 8, 0, 0)
     client = _make_client([])

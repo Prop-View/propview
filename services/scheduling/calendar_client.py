@@ -156,8 +156,8 @@ class GoogleCalendarClient:
         # "can't compare offset-naive and offset-aware datetimes".
         return [
             TimeSlot(
-                self.normalize_datetime(datetime.fromisoformat(b["start"])),
-                self.normalize_datetime(datetime.fromisoformat(b["end"])),
+                self.normalize_datetime(_parse_google_datetime(b["start"])),
+                self.normalize_datetime(_parse_google_datetime(b["end"])),
             )
             for b in busy
         ]
@@ -286,6 +286,21 @@ class GoogleCalendarClient:
         around this (see tools/book_site_visit.py) to avoid the race the
         plan's risk register flags."""
         return await asyncio.to_thread(self._book_event_sync, slot, summary, description)
+
+
+def _parse_google_datetime(value: str) -> datetime:
+    """Google's freebusy API returns UTC as a trailing 'Z'
+    ("2026-12-18T17:00:00Z"). datetime.fromisoformat only learned to
+    accept that in Python 3.11, and this project still supports 3.10 --
+    where it raises "Invalid isoformat string" instead.
+
+    This was invisible for as long as the connected calendar had no
+    events at all: an empty busy list never reaches the parser. The
+    first real booking made every availability check raise.
+    """
+    if value.endswith(("Z", "z")):
+        value = value[:-1] + "+00:00"
+    return datetime.fromisoformat(value)
 
 
 def _round_up_to_slot(moment: datetime, duration_minutes: int) -> datetime:

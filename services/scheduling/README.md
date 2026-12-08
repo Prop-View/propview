@@ -80,13 +80,27 @@ requirement, given this MVP runs one Redis instance.
 Twilio has no funded account here. **Google Calendar now does** — a real
 account was connected via OAuth on 2026-12-07 (procedure in the root
 `CLAUDE.md` §33), and `freebusy.query` has been exercised against it for
-real: the per-weekday schedule, the travel buffer and the notice floor
-are all read from `tenant_settings` and applied live, with the floor
-confirmed binding at 300 and 480 minutes and landing on clean slot
-boundaries. **Still unverified live**: `events().insert()` (no real
-booking has been written to that calendar yet), and the travel buffer's
-effect on a real busy block — the connected calendar has no events in
-the next 21 days, so there is nothing for it to bite on.
+real, and so has `events().insert()`: a verification script booked a
+clearly-labelled test event, read it back through freebusy, confirmed
+the buffer withheld the slots either side of it (10:30 and 12:00 around
+an 11:00-12:00 event, with 10:00 and 12:30 still offered), then deleted
+it. The per-weekday schedule, travel buffer and notice floor are all
+read from `tenant_settings` and applied live, the floor confirmed
+binding at 300 and 480 minutes and landing on clean slot boundaries.
+
+**That run found a bug nothing else could have.** Google returns busy
+times as a trailing `Z` (`2026-12-18T17:00:00Z`), which
+`datetime.fromisoformat` only accepts from Python 3.11 — on 3.10 it
+raises `Invalid isoformat string`. An empty busy list never reaches the
+parser, so a connected calendar with no events looked perfectly healthy
+right up until the first real booking, at which point every availability
+check would have raised. Fixed in `_parse_google_datetime`, with a
+regression test; the mocked tests had always used offset-qualified
+strings Google does not actually send.
+
+**Still unverified live**: booking through the full `book_site_visit`
+tool path (Redis lock + `appointments` row + SMS), as opposed to
+`book_event` alone — the Twilio account is unfunded.
 
 Tested against mocks otherwise:
 - `tests/test_calendar_client.py` — mocks `googleapiclient`, verifies
@@ -123,10 +137,11 @@ python -m pytest tests/ -v
 - [x] Redis distributed locking on calendar slot keys during booking
       (Sprint 4 risk mitigation) — simplified to a single-instance lock,
       see above.
-- [~] Live-verified against a real Google Calendar — availability reads
-      (`freebusy.query`) confirmed against a real connected account
-      2026-12-08; `events().insert()` and the travel buffer against a
-      real busy block are still outstanding (see "Not live-verified").
+- [x] Live-verified against a real Google Calendar — `freebusy.query`,
+      `events().insert()`, the travel buffer against a real busy block,
+      and the notice floor all confirmed against a real connected
+      account 2026-12-08. Booking via the full `book_site_visit` tool
+      path (Redis + SMS) is still mock-only; see "Not live-verified".
 - [ ] Live-verified against a real Twilio account — no funded account
       available in this environment.
 - [ ] E2E API testing for appointment booking and lead capture (PROP-406)
