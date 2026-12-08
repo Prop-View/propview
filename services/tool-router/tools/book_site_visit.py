@@ -9,7 +9,7 @@ Redis distributed locking on calendar slot keys during booking execution").
 from __future__ import annotations
 
 import sys
-from datetime import datetime, timedelta
+from datetime import timedelta
 from pathlib import Path
 
 import asyncpg

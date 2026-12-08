@@ -98,6 +98,7 @@ async def ingest_document(
                     raise HTTPException(status_code=404, detail="Property not found")
 
     client = genai.Client(api_key=os.environ["GEMINI_API_KEY"])
+    helpers = _ingestion_helpers()
     try:
         embeddings = await asyncio.to_thread(helpers.embed_chunks, client, chunks)
     except APIError as exc:

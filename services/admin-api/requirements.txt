@@ -4,6 +4,7 @@ asyncpg>=0.31.0
 cryptography>=49.0.0
 redis>=8.1.0
 pytest>=8.0.0
+pytest-asyncio>=1.4.0
 httpx>=0.28.0
 python-dotenv>=1.0.0
 argon2-cffi>=23.1.0
@@ -11,3 +12,10 @@ python-multipart>=0.0.20
 google-genai>=1.75.0
 pgvector>=0.5.0
 pypdf>=5.0.0
+# test_phase4_booking_hours.py imports ../scheduling/calendar_client.py via
+# sys.path to compare WEEKDAY_KEYS for parity -- that module's own
+# module-level imports need these at import time. See CLAUDE.md section 16's
+# general rule: a sys.path import of a sibling service needs that sibling's
+# dependencies declared here too.
+google-api-python-client>=2.196.0
+google-auth>=2.52.0
