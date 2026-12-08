@@ -40,6 +40,19 @@ GOOGLE_TOKEN_URI = "https://oauth2.googleapis.com/token"
 # freebusy reports 12:00 as free when an event ends at 12:00, but the
 # agent is still across town; without this the system offers slots it
 # cannot honour. Per-tenant via tenant_settings.booking_buffer_minutes.
+# A caller who cannot have Tuesday 2pm usually wants one of two things:
+# a time near 2pm on Tuesday, or 2pm on another day. Filling all three
+# voice-sized offers with near-2pm-Tuesday times buries the second kind,
+# so same-day alternatives are capped and the rest go to other days.
+MAX_SAME_DAY_ALTERNATIVES = 2
+# And the mirror of that: three offers at the requested clock time on
+# three different days is the same failure pointed the other way. One of
+# each kind, then fill with the soonest.
+MAX_SAME_TIME_ALTERNATIVES = 1
+# Ranking happens locally over one freebusy round trip rather than one
+# probe per candidate day -- full-turn latency is already over target.
+MAX_ALTERNATIVE_CANDIDATES = 120
+
 DEFAULT_BUFFER_MINUTES = 30
 
 # How far ahead the earliest offerable slot must be. Stops a caller
@@ -105,6 +118,29 @@ class WeeklyHours:
         """False means every day is closed -- a search would otherwise walk
         the entire window one day at a time and return nothing."""
         return any(window is not None for window in self.days.values())
+
+
+@dataclass(frozen=True)
+class SlotVerdict:
+    """Whether one specific requested time can be offered, and if not, why.
+
+    The reason is the point. "That's already booked", "that's outside our
+    viewing hours" and "I need a couple of hours' notice" are three
+    different things to say to a caller, and an agent that only knows
+    "no" says the wrong one.
+    """
+
+    slot: "TimeSlot"
+    available: bool
+    reason: str | None = None
+
+    def to_dict(self) -> dict:
+        return {
+            "start": self.slot.start.isoformat(),
+            "end": self.slot.end.isoformat(),
+            "available": self.available,
+            "reason": self.reason,
+        }
 
 
 class GoogleCalendarClient:
@@ -277,6 +313,93 @@ class GoogleCalendarClient:
         }
         created = self._service.events().insert(calendarId=self._calendar_id, body=event).execute()
         return created["id"]
+
+    async def evaluate_slot(self, start: datetime, duration_minutes: int = DEFAULT_SLOT_MINUTES) -> SlotVerdict:
+        """Can this exact time be offered, and if not, why not.
+
+        Policy reasons (past, too soon, closed, outside hours) are
+        decided locally and short-circuit before any Google call -- only
+        "is something already in the diary" needs a round trip.
+        """
+        start = self.normalize_datetime(start)
+        slot = TimeSlot(start, start + timedelta(minutes=duration_minutes))
+        now = self.normalize_datetime(now_utc())
+
+        if start < now:
+            return SlotVerdict(slot, False, "in_the_past")
+        if self.min_notice_minutes and start < now + timedelta(minutes=self.min_notice_minutes):
+            return SlotVerdict(slot, False, "too_soon")
+
+        window = self.weekly_hours.window_for(start)
+        if window is None:
+            return SlotVerdict(slot, False, "closed_that_day")
+        start_hour, end_hour = window
+        ends_past_close = slot.end.hour > end_hour or (slot.end.hour == end_hour and slot.end.minute > 0)
+        if start.hour < start_hour or start.hour >= end_hour or ends_past_close:
+            return SlotVerdict(slot, False, "outside_hours")
+
+        # find_open_slots applies the buffer and returns this exact start
+        # only if it is genuinely free. min_notice is already settled
+        # above, so pass 0 rather than letting it re-decide.
+        open_here = await self.find_open_slots(
+            slot.start, slot.end + timedelta(seconds=1),
+            duration_minutes=duration_minutes, max_results=1, min_notice_minutes=0,
+        )
+        if open_here and open_here[0].start == slot.start:
+            return SlotVerdict(slot, True, None)
+        return SlotVerdict(slot, False, "already_booked")
+
+    async def find_alternatives(
+        self,
+        preferred_start: datetime,
+        duration_minutes: int = DEFAULT_SLOT_MINUTES,
+        search_days: int = 3,
+        max_results: int = 3,
+    ) -> list[TimeSlot]:
+        """Offers ranked for a caller who cannot have the time they asked
+        for: nearest same-day first, then the same clock time on a later
+        day, then whatever else is open.
+
+        One freebusy query covers the whole horizon and the ranking is
+        done locally -- probing each candidate day separately would be a
+        round trip per day inside a live conversation.
+        """
+        preferred_start = self.normalize_datetime(preferred_start)
+        day_start = preferred_start.replace(hour=0, minute=0, second=0, microsecond=0)
+        candidates = await self.find_open_slots(
+            day_start,
+            day_start + timedelta(days=search_days + 1),
+            duration_minutes=duration_minutes,
+            max_results=MAX_ALTERNATIVE_CANDIDATES,
+        )
+        candidates = [s for s in candidates if s.start != preferred_start]
+
+        same_day = sorted(
+            (s for s in candidates if s.start.date() == preferred_start.date()),
+            # Ties broken by the later time: offered "1:30 or 2:30?" for a
+            # 2:00 request, a caller hears the two as equivalent, and the
+            # later one leaves their morning alone.
+            key=lambda s: (abs(s.start - preferred_start), -s.start.timestamp()),
+        )[:MAX_SAME_DAY_ALTERNATIVES]
+
+        later = [s for s in candidates if s.start.date() > preferred_start.date()]
+        wanted_clock = (preferred_start.hour, preferred_start.minute)
+        same_time = [s for s in later if (s.start.hour, s.start.minute) == wanted_clock][
+            :MAX_SAME_TIME_ALTERNATIVES
+        ]
+
+        ranked: list[TimeSlot] = [*same_day, *same_time]
+        # Whatever is left goes to days not yet represented, soonest
+        # first. Offering 9:00 and 9:30 on one day is one option read out
+        # twice; a caller rejecting the day rejects both.
+        spoken_for = {s.start.date() for s in ranked}
+        for slot in later:
+            if len(ranked) >= max_results:
+                break
+            if slot.start.date() not in spoken_for:
+                ranked.append(slot)
+                spoken_for.add(slot.start.date())
+        return ranked[:max_results]
 
     async def book_event(self, slot: TimeSlot, summary: str, description: str = "") -> str:
         """Returns the Google Calendar event id. Callers should still

@@ -56,6 +56,27 @@ freebusy alone offers slots a real agent cannot honour:
 | `booking_buffer_minutes` (019) | 30 | Travel time. A slot may not touch either side of a real commitment: freebusy calls 12:00 free when an event ends at 12:00, but the agent is still across town. The freebusy query window is widened by the same amount, because an event ending shortly *before* the search range still eats the first slot. |
 | `booking_min_notice_minutes` (019) | 120 | How far ahead the agent may offer. Nothing before `now + notice` is generated at all, and the floor is rounded up onto the slot grid — "now + 2h" is 10:48:33, which is not an offer a caller can act on. |
 
+## Answering a caller who named a time
+
+`find_open_slots` answers "what have you got?". A caller who says
+"Thursday at 2" is asking something else, and `check_calendar_slots`
+routes that to two methods built for it:
+
+- `evaluate_slot` returns a verdict on that exact time, with a reason
+  when the answer is no: `already_booked`, `outside_hours`,
+  `closed_that_day`, `too_soon` or `in_the_past`. The reason is the
+  point — those are five different sentences to say to a caller, and an
+  agent that only knows "no" says the wrong one. The policy reasons are
+  decided locally and short-circuit before any Google call.
+- `find_alternatives` ranks what to offer instead: up to two nearest
+  times the same day, then one at the same clock time on a later day,
+  then the soonest remaining with at most one per day. Three offers
+  should be three *choices* — three near-2pm-Thursday times bury the
+  caller whose Thursday is the problem, and 9:00 plus 9:30 on one day is
+  one option read out twice. One freebusy query covers the whole
+  horizon and the ranking is local; probing each candidate day would be
+  a round trip per day inside a live conversation (§8's latency note).
+
 The buffer is a fact about real availability, so it applies everywhere.
 The notice floor is a policy about what to *offer*, so
 `book_site_visit`'s re-check-under-lock passes `min_notice_minutes=0`

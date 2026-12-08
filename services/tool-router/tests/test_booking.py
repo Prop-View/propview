@@ -141,7 +141,18 @@ def _availability_day() -> datetime:
     return day
 
 
+def _naive(day: datetime, hour: int, minute: int = 0) -> str:
+    """An input as a caller's words reach the tool: a wall-clock time with
+    no offset, which the tool interprets in the tenant's own zone. Most
+    of this module's tenant has no time_zone set and so runs in UTC --
+    an offset-qualified 14:00-06:00 would land at 20:00 for it, outside
+    any sane bookable window."""
+    return day.replace(hour=hour, minute=minute, tzinfo=None).isoformat()
+
+
 def _iso(day: datetime, hour: int, minute: int = 0) -> str:
+    """The same instant as the tenant's own zone renders it -- for
+    expectations, not inputs."""
     return day.replace(hour=hour, minute=minute).isoformat()
 
 
@@ -163,13 +174,63 @@ def test_check_calendar_slots_returns_open_slots(client):
     with patch("calendar_client.build", return_value=mock_service):
         day = _availability_day()
         resp = call_tool(
-            client, "check_calendar_slots", {"earliest": _iso(day, 9), "search_days": 1}
+            client, "check_calendar_slots", {"earliest": _naive(day, 9), "search_days": 1}
         )
 
     assert resp.status_code == 200
     slots = resp.json()["result"]["available_slots"]
     assert len(slots) == 3
     assert all("start" in s and "end" in s for s in slots)
+
+
+def test_preferred_start_that_is_free_comes_back_available(client):
+    day = _availability_day()
+    mock_service = _mock_calendar_build()
+    with patch("calendar_client.build", return_value=mock_service):
+        resp = call_tool(
+            client, "check_calendar_slots", {"preferred_start": _naive(day, 14)}
+        )
+
+    assert resp.status_code == 200
+    result = resp.json()["result"]
+    assert result["requested"]["available"] is True
+    assert result["requested"]["reason"] is None
+    # Populated either way, so a caller ignoring `requested` still has
+    # something to offer out loud.
+    offered = datetime.fromisoformat(result["available_slots"][0]["start"])
+    assert (offered.hour, offered.minute) == (14, 0)
+
+
+def test_preferred_start_that_is_taken_comes_back_with_alternatives(client):
+    """The shape the agent needs: a reason it can say out loud, and
+    offers that are not the time it just declined."""
+    day = _availability_day()
+    mock_service = _mock_calendar_build(busy_ranges=[(_naive(day, 14), _naive(day, 15))])
+    with patch("calendar_client.build", return_value=mock_service):
+        resp = call_tool(
+            client, "check_calendar_slots", {"preferred_start": _naive(day, 14)}
+        )
+
+    assert resp.status_code == 200
+    result = resp.json()["result"]
+    assert result["requested"]["available"] is False
+    assert result["requested"]["reason"] == "already_booked"
+    offered = [datetime.fromisoformat(s["start"]) for s in result["available_slots"]]
+    assert offered, "a busy slot must still produce something to offer"
+    assert all(o != day.replace(hour=14, tzinfo=o.tzinfo) for o in offered)
+
+
+def test_preferred_start_outside_bookable_hours_is_not_reported_as_booked(client):
+    """'We close at five' and 'someone has it' are different sentences."""
+    day = _availability_day()
+    mock_service = _mock_calendar_build()
+    with patch("calendar_client.build", return_value=mock_service):
+        resp = call_tool(
+            client, "check_calendar_slots", {"preferred_start": _naive(day, 20)}
+        )
+
+    assert resp.status_code == 200
+    assert resp.json()["result"]["requested"]["reason"] == "outside_hours"
 
 
 def test_check_calendar_slots_requires_calendar_configured(client):
@@ -244,7 +305,7 @@ def test_booking_uses_tenant_calendar_and_sms_settings(client, property_id):
             availability = call_tool(
                 client,
                 "check_calendar_slots",
-                {"earliest": _iso(day, 8, 30), "search_days": 1},
+                {"earliest": _naive(day, 8, 30), "search_days": 1},
             )
         assert availability.status_code == 200
         available_slot = availability.json()["result"]["available_slots"][0]["start"]
