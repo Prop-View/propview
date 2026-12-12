@@ -24,10 +24,36 @@ import hmac
 import os
 import secrets
 from dataclasses import dataclass
+from datetime import datetime, timedelta, timezone
 
-from fastapi import Depends, Header, HTTPException
+from fastapi import Depends, Header, HTTPException, Request
 
 from db import tenant_connection
+
+
+def _bounded_int(name: str, default: int, low: int, high: int) -> int:
+    value = int(os.environ.get(name, str(default)))
+    if not low <= value <= high:
+        raise RuntimeError(f"{name} must be between {low} and {high}")
+    return value
+
+
+# PV-AUTH-02: idle timeout on top of the absolute SESSION_TTL_SECONDS
+# (accounts.py). A session unused for this long is rejected exactly like an
+# expired one.
+SESSION_IDLE_MINUTES = _bounded_int("SESSION_IDLE_MINUTES", 30, 5, 480)
+# Sensitive actions need a password/TOTP proof this recent (login counts).
+REAUTH_WINDOW_MINUTES = _bounded_int("REAUTH_WINDOW_MINUTES", 10, 1, 60)
+# last_seen_at is refreshed at most this often, so a busy dashboard is not
+# one UPDATE per request.
+_LAST_SEEN_REFRESH = timedelta(seconds=60)
+
+
+def mfa_required_for_owners() -> bool:
+    """PV-AUTH-01 policy knob, read per request so it can be flipped without
+    a code change. Default false: turning it on forces every owner without
+    MFA into enrollment-only mode at their next request."""
+    return os.environ.get("MFA_REQUIRED_FOR_OWNERS", "false").strip().lower() in {"1", "true", "yes"}
 
 
 @dataclass(frozen=True)
@@ -37,6 +63,8 @@ class AuthPrincipal:
     role: str | None
     auth_type: str
     session_token_hash: str | None = None
+    reauthenticated_at: datetime | None = None
+    mfa_enabled: bool = False
 
 
 def generate_api_key() -> str:
@@ -66,8 +94,15 @@ async def require_platform_token(authorization: str | None = Header(default=None
         raise HTTPException(status_code=401, detail="Invalid platform operator token")
 
 
+# Routes an owner may still reach while MFA_REQUIRED_FOR_OWNERS forces
+# enrollment: enough to enroll, re-authenticate, see who they are, sign out.
+_MFA_ENROLLMENT_ROUTES = ("/mfa", "/me", "/logout", "/reauthenticate")
+
+
 async def require_tenant_auth(
-    tenant_id: str, authorization: str | None = Header(default=None)
+    tenant_id: str,
+    request: Request,
+    authorization: str | None = Header(default=None),
 ) -> AuthPrincipal:
     """Gates every tenant-scoped admin-api route. The token must both be
     valid AND belong to *this* tenant_id -- a key provisioned for one
@@ -76,29 +111,51 @@ async def require_tenant_auth(
     if not authorization or not authorization.startswith("Bearer "):
         raise HTTPException(status_code=401, detail="Missing or malformed Authorization header")
     token = authorization.removeprefix("Bearer ")
+    token_hash = hashlib.sha256(token.encode()).hexdigest()
 
     async with tenant_connection(tenant_id) as conn:
         session = await conn.fetchrow(
             """
-            SELECT s.user_id, u.role
+            SELECT s.id, s.user_id, u.role, s.last_seen_at, s.reauthenticated_at,
+                   u.mfa_enabled_at
             FROM account_sessions AS s
             JOIN account_users AS u
               ON u.id = s.user_id AND u.tenant_id = s.tenant_id
             WHERE s.tenant_id = $1 AND s.token_hash = $2
               AND s.revoked_at IS NULL AND s.expires_at > now()
+              AND s.last_seen_at > now() - make_interval(mins => $3)
               AND u.is_active AND u.email_verified_at IS NOT NULL
             """,
             tenant_id,
-            hashlib.sha256(token.encode()).hexdigest(),
+            token_hash,
+            SESSION_IDLE_MINUTES,
         )
         if session is not None:
-            return AuthPrincipal(
+            if datetime.now(timezone.utc) - session["last_seen_at"] >= _LAST_SEEN_REFRESH:
+                await conn.execute(
+                    "UPDATE account_sessions SET last_seen_at = now() WHERE tenant_id = $1 AND id = $2",
+                    tenant_id,
+                    session["id"],
+                )
+            principal = AuthPrincipal(
                 tenant_id=tenant_id,
                 user_id=session["user_id"],
                 role=session["role"],
                 auth_type="session",
-                session_token_hash=hashlib.sha256(token.encode()).hexdigest(),
+                session_token_hash=token_hash,
+                reauthenticated_at=session["reauthenticated_at"],
+                mfa_enabled=session["mfa_enabled_at"] is not None,
             )
+            if (
+                principal.role == "owner"
+                and not principal.mfa_enabled
+                and mfa_required_for_owners()
+            ):
+                allowed_prefix = f"/auth/{tenant_id}"
+                path = request.url.path
+                if not any(path.startswith(allowed_prefix + route) for route in _MFA_ENROLLMENT_ROUTES):
+                    raise HTTPException(status_code=403, detail="mfa_enrollment_required")
+            return principal
         row = await conn.fetchrow(
             "SELECT admin_api_key_hash FROM tenant_settings WHERE tenant_id = $1", tenant_id
         )
@@ -136,4 +193,51 @@ async def require_owner_or_machine(
         return principal
     if principal.role != "owner":
         raise HTTPException(status_code=403, detail="Owner session required")
+    return principal
+
+
+def _has_recent_reauth(principal: AuthPrincipal) -> bool:
+    if principal.reauthenticated_at is None:
+        return False
+    age = datetime.now(timezone.utc) - principal.reauthenticated_at
+    return age <= timedelta(minutes=REAUTH_WINDOW_MINUTES)
+
+
+def _reauth_required() -> HTTPException:
+    # Stable machine-readable detail: the dashboard prompts for the
+    # password (or TOTP code), calls POST /auth/{tenant}/reauthenticate,
+    # then retries the original request.
+    return HTTPException(status_code=403, detail="reauth_required")
+
+
+async def require_recent_reauth(
+    principal: AuthPrincipal = Depends(require_tenant_auth),
+) -> AuthPrincipal:
+    """PV-AUTH-02: a browser session that proved the password or a TOTP
+    code within REAUTH_WINDOW_MINUTES (signing in counts)."""
+    if principal.auth_type != "session":
+        raise HTTPException(status_code=403, detail="Browser session required")
+    if not _has_recent_reauth(principal):
+        raise _reauth_required()
+    return principal
+
+
+async def require_owner_recent_reauth(
+    principal: AuthPrincipal = Depends(require_owner),
+) -> AuthPrincipal:
+    if not _has_recent_reauth(principal):
+        raise _reauth_required()
+    return principal
+
+
+async def require_owner_recent_reauth_or_machine(
+    principal: AuthPrincipal = Depends(require_owner_or_machine),
+) -> AuthPrincipal:
+    """Machine API keys cannot re-authenticate interactively; they keep
+    access (a separate, platform-issued credential). Owner browser
+    sessions must have re-authenticated recently."""
+    if principal.auth_type == "api_key":
+        return principal
+    if not _has_recent_reauth(principal):
+        raise _reauth_required()
     return principal

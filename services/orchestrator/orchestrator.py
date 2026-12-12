@@ -24,6 +24,7 @@ import logging
 import sys
 import time
 import wave
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Awaitable, Callable, Protocol
 
@@ -31,9 +32,17 @@ import asyncpg
 from google.genai import types as genai_types
 from livekit import api, rtc
 
+import system_clips
 from conversation_context import ContextLine, ConversationContextStore
-from conversation_store import ToolInvocationRecord, record_compliance_event, save_conversation_data
+from conversation_store import (
+    ToolInvocationRecord,
+    record_call_consent,
+    record_compliance_event,
+    save_conversation_data,
+)
 from db import tenant_connection
+from log_redaction import redact_text, summarize_tool_args
+from system_clips import OPENING_SCRIPT_VERSION, SYSTEM_AUDIO_DIR, SystemClip, load_clip_pcm, play_pcm, wait_for_playout
 from gemini_live_client import (
     AudioChunk,
     Interrupted,
@@ -43,7 +52,7 @@ from gemini_live_client import (
     TurnComplete,
 )
 from human_transfer import transfer_to_broker
-from metrics import FALLBACK_SWITCHES, HUMAN_TRANSFERS, TOOL_CALLS, TOOL_LATENCY_SECONDS
+from metrics import FALLBACK_SWITCHES, GUARDRAIL_EVENTS, HUMAN_TRANSFERS, TOOL_CALLS, TOOL_LATENCY_SECONDS
 from pre_transfer_summary import build_pre_transfer_summary
 from session_store import SessionStore
 from telemetry import CallTelemetry, log_event
@@ -56,6 +65,15 @@ from vap_processor import SpeechActivityDetector  # noqa: E402
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "compliance"))
 from fair_housing_filter import check_fair_housing  # noqa: E402
+from guardrails import (  # noqa: E402
+    OutputFinding,
+    PromptLeakDetector,
+    check_agent_output,
+    detect_consent_objection,
+    detect_escalation_request,
+    detect_prompt_injection,
+    mask_card_numbers,
+)
 
 sys.path.append(str(Path(__file__).resolve().parent.parent / "scheduling"))  # append, not insert(0) -- see tool-router/tools/_calendar_context.py
 from sms_dispatch import SmsDispatchError, send_sms  # noqa: E402
@@ -206,6 +224,33 @@ GREETING_KICKOFF_TEXT = (
 # chopped. Set to 0.0 to restore the old behaviour exactly.
 DEFAULT_GREETING_AUDIO_HOLDOFF_SECONDS = 0.5
 
+# PV-DISC-01: sent instead of GREETING_KICKOFF_TEXT when the recorded
+# opening disclosure (system_clips.OPENING) has just played, so the agent
+# does not read the transcription/privacy notice out a second time. The
+# AI disclosure itself stays in the agent's greeting too -- the system
+# prompt requires it, and saying it twice is harmless where once
+# missing is not.
+GREETING_AFTER_OPENING_KICKOFF_TEXT = (
+    "[The caller has just connected and has already heard a recorded notice "
+    "that they are talking to an automated AI assistant, that the call is "
+    "transcribed, and that they can ask for a person at any time. Do not repeat "
+    "that notice. Open the call now, in one short turn. Do not read this note aloud.]"
+)
+
+# PV-AI-03: the Nth prompt-injection match in one call escalates (human
+# transfer if configured, otherwise a fixed steering announcement).
+# Matches before that are recorded only -- the detector is a heuristic,
+# and one odd sentence should not change the call.
+DEFAULT_INJECTION_ESCALATE_AFTER = 3
+
+# PV-AI-04: at most this many spoken AI-identity corrections per call.
+MAX_AI_IDENTITY_CORRECTIONS = 2
+
+# PV-COST-01 defaults (call_session.py reads the env overrides).
+DEFAULT_DURATION_WARNING_LEAD_SECONDS = 60.0
+DEFAULT_IDLE_END_AFTER_PROMPT_SECONDS = 20.0
+CALL_LIMITS_TICK_SECONDS = 1.0
+
 
 def build_gemini_tools(remote_tools: list[genai_types.Tool]) -> list[genai_types.Tool]:
     """Merges the Tool Router's remote tool schemas with locally-dispatched
@@ -257,7 +302,17 @@ class CallOrchestrator:
         backchannel_delay_seconds: float | None = DEFAULT_BACKCHANNEL_DELAY_SECONDS,
         utterance_settle_seconds: float = DEFAULT_UTTERANCE_SETTLE_SECONDS,
         barge_in_suppress_timeout_seconds: float = DEFAULT_BARGE_IN_SUPPRESS_TIMEOUT_SECONDS,
-        fair_housing_enforce: bool = False,
+        fair_housing_enforce: bool = True,
+        opening_disclosure: bool = True,
+        kill_switch_check: Callable[[], Awaitable[tuple[bool, str]]] | None = None,
+        kill_switch_poll_seconds: float = 5.0,
+        max_call_seconds: float | None = None,
+        duration_warning_lead_seconds: float = DEFAULT_DURATION_WARNING_LEAD_SECONDS,
+        idle_prompt_seconds: float | None = None,
+        idle_end_after_prompt_seconds: float = DEFAULT_IDLE_END_AFTER_PROMPT_SECONDS,
+        injection_escalate_after: int = DEFAULT_INJECTION_ESCALATE_AFTER,
+        deterministic_escalation: bool = True,
+        system_prompt_text: str | None = None,
     ):
         self._room = room
         self._gemini = gemini_session
@@ -358,11 +413,54 @@ class CallOrchestrator:
         # utterance that just ended.
         self._caller_speech_open = False
         self._caller_speech_ended_at: float | None = None
-        # Shadow mode by default: the deterministic Fair Housing filter
-        # has never run against real caller audio, because the signal it
-        # keyed off was never delivered. It logs its matches until a real
-        # call shows the match rate is right. See _complete_utterance.
+        # PV-AI-07 (2026-12-11): enforcing by default. Was shadow mode
+        # (log only) because the filter had never run against real caller
+        # audio; still overridable (FAIR_HOUSING_ENFORCE=false) for that
+        # measurement. See _complete_utterance.
         self._fair_housing_enforce = fair_housing_enforce
+
+        # ---- security controls (2026-12-11) ----
+        # PV-DISC-01: recorded opening disclosure before any agent audio.
+        # Caller audio is not forwarded until it has played (the gate
+        # below), so the model cannot start a turn underneath it.
+        self._opening_disclosure = opening_disclosure
+        self._opening_started = False
+        self._opening_done = asyncio.Event()
+        if not opening_disclosure:
+            self._opening_done.set()
+        # True while ANY orchestrator-owned recording (opening, guardrail,
+        # limit, kill-switch announcement) is being captured: model audio
+        # is dropped rather than interleaved with it frame by frame.
+        self._system_clip_playing = False
+        self._system_clip_task: asyncio.Task | None = None
+        # Set once the call is being handed off or ended by the
+        # orchestrator itself; model audio is dropped for good from then.
+        self._ai_audio_blocked = False
+        self._terminal_action_started = False
+        self._transfer_in_progress = False
+        # Set when the orchestrator decides the call must end (kill
+        # switch, limits). call_session.py waits on it and hangs up.
+        self.call_end_requested = asyncio.Event()
+        self.call_end_reason: str | None = None
+        # PV-DISC-04
+        self._kill_switch_check = kill_switch_check
+        self._kill_switch_poll_seconds = kill_switch_poll_seconds
+        # PV-COST-01
+        self._max_call_seconds = max_call_seconds
+        self._duration_warning_lead_seconds = duration_warning_lead_seconds
+        self._duration_warning_played = False
+        self._idle_prompt_seconds = idle_prompt_seconds
+        self._idle_end_after_prompt_seconds = idle_end_after_prompt_seconds
+        self._last_caller_activity = time.monotonic()
+        self._last_agent_activity = time.monotonic()
+        self._idle_prompted_at: float | None = None
+        # PV-AI-03 / PV-DISC-03 / PV-PRIV-05 / PV-AI-04
+        self._injection_escalate_after = injection_escalate_after
+        self._injection_hits = 0
+        self._deterministic_escalation = deterministic_escalation
+        self._pan_warning_played = False
+        self._ai_identity_corrections = 0
+        self._prompt_leak_detector = PromptLeakDetector(system_prompt_text) if system_prompt_text else None
 
     async def start(self) -> None:
         self._telemetry.start()
@@ -384,12 +482,19 @@ class CallOrchestrator:
         # caller track would never fire one and we'd never forward their
         # audio to Gemini (one-way call: agent talks, never hears back).
         self._room.on("track_subscribed", self._on_track_subscribed)
+        # PV-DISC-03: keypad 0 asks for a person. LiveKit's SIP bridge
+        # forwards RFC 2833 DTMF to the room as this event.
+        self._room.on("sip_dtmf_received", self._on_sip_dtmf)
         for participant in self._room.remote_participants.values():
             for publication in participant.track_publications.values():
                 if publication.kind == rtc.TrackKind.KIND_AUDIO and publication.track is not None:
                     self._start_forwarding_caller_audio(publication.track, participant)
 
         self._tasks.append(asyncio.create_task(self._forward_gemini_audio_to_room()))
+        if self._kill_switch_check is not None:
+            self._tasks.append(asyncio.create_task(self._watch_kill_switch()))
+        if self._max_call_seconds or self._idle_prompt_seconds:
+            self._tasks.append(asyncio.create_task(self._enforce_call_limits()))
 
     def _on_track_subscribed(self, track: rtc.Track, publication, participant) -> None:
         if track.kind != rtc.TrackKind.KIND_AUDIO:
@@ -403,15 +508,117 @@ class CallOrchestrator:
         if track.sid in self._forwarded_track_sids:
             return
         self._forwarded_track_sids.add(track.sid)
-        logger.info("Subscribed to caller audio track from %s", participant.identity)
+        # PV-PRIV-01: a SIP participant's identity embeds the caller's
+        # number ("sip_+1..."), so it is logged redacted (phone hashed).
+        logger.info("Subscribed to caller audio track from %s", redact_text(participant.identity))
         self._telemetry.record_track_subscribed(participant.identity)
         self._caller_identity = participant.identity  # needed for PROP-503's transfer_sip_participant call
         self._capture_caller_phone_number(participant)
-        greeted = self._maybe_greet_caller()
+        greeted = self._maybe_open_call()
         # Only the track that triggered the greeting waits. A second track
         # arriving later is not racing anything.
         holdoff = self._greeting_audio_holdoff_seconds if greeted else 0.0
         self._tasks.append(asyncio.create_task(self._forward_caller_audio_to_gemini(track, holdoff)))
+
+    def _maybe_open_call(self) -> bool:
+        """PV-DISC-01: play the recorded opening disclosure, then greet.
+
+        Returns whether this track triggered the call's opening (and so
+        should apply the greeting holdoff). Falls back to the plain
+        greeting kickoff when the opening is disabled."""
+        if not self._opening_disclosure:
+            return self._maybe_greet_caller()
+        if self._opening_started:
+            return False
+        self._opening_started = True
+        self._tasks.append(asyncio.create_task(self._run_opening()))
+        return True
+
+    def _active_engine(self) -> str:
+        return "fallback" if self._fallback_session is not None else "gemini"
+
+    async def _run_opening(self) -> None:
+        """Play the opening disclosure recording, log consent, then let
+        the agent greet and release the caller's audio.
+
+        Engine-agnostic by construction: the orchestrator plays the clip
+        onto its own AudioSource, so a call that is already on the
+        cascaded fallback hears exactly the same words (PV-AI-10)."""
+        played = False
+        try:
+            pcm = load_clip_pcm(SYSTEM_AUDIO_DIR / f"{system_clips.OPENING.name}.wav")
+            if pcm is None or self._publish_source is None:
+                # Never fail the call over a missing recording -- but this
+                # is a compliance gap, so it is loud, and no consent row
+                # is written for an opening that was not played. The
+                # system prompt's own AI disclosure still applies.
+                logger.error("Opening disclosure clip unavailable -- falling back to the prompt-only AI disclosure")
+                log_event(
+                    "opening_disclosure_unavailable",
+                    self._room.name,
+                    payload={"opening_version": OPENING_SCRIPT_VERSION},
+                    level="ERROR",
+                )
+            else:
+                self._system_clip_playing = True
+                self._agent_speaking = True
+                try:
+                    await play_pcm(self._publish_source, pcm)
+                finally:
+                    self._system_clip_playing = False
+                    self._agent_speaking = False
+                played = True
+                played_at = datetime.now(timezone.utc).isoformat()
+                engine = self._active_engine()
+                self._record_system_line(system_clips.OPENING.text)
+                log_event(
+                    "opening_disclosure_played",
+                    self._room.name,
+                    payload={"opening_version": OPENING_SCRIPT_VERSION, "path": engine},
+                )
+                self._tasks.append(asyncio.create_task(self._record_opening_consent(played_at, engine)))
+            self._mark_agent_activity()
+            if self._greet_on_connect and not self._greeting_sent:
+                send_text = getattr(self._gemini, "send_text", None)
+                if send_text is None:
+                    logger.info("Session exposes no send_text() -- skipping the connect greeting")
+                else:
+                    self._greeting_sent = True
+                    await self._send_greeting_kickoff(
+                        send_text, GREETING_AFTER_OPENING_KICKOFF_TEXT if played else GREETING_KICKOFF_TEXT
+                    )
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:  # noqa: BLE001 -- never lose a call over the opening
+            logger.exception("Opening disclosure failed")
+            self._telemetry.record_error("opening_disclosure", exc)
+        finally:
+            self._opening_done.set()
+
+    async def _record_opening_consent(self, played_at: str, engine: str) -> None:
+        """PV-DISC-01: the consent ledger entry for this call's opening.
+
+        Verbal, implied by the caller continuing after the notice -- see
+        COMPLIANCE_AND_ESCALATION.md for why an objection is not detected
+        reliably. Best-effort: a failed write is logged, never fatal."""
+        if not self._database_url:
+            return
+        try:
+            await record_call_consent(
+                self._database_url,
+                self._tenant_id,
+                self._room.name,
+                purposes=("recording", "data_processing"),
+                evidence={
+                    "opening_version": OPENING_SCRIPT_VERSION,
+                    "played_at": played_at,
+                    "path": engine,
+                    "disclosed": ["ai_assistant", "transcription", "privacy_notice_on_request", "human_on_request"],
+                },
+            )
+        except Exception:
+            logger.exception("Failed to record opening consent for call %s", self._room.name)
+            log_event("consent_record_failed", self._room.name, level="ERROR")
 
     def _maybe_greet_caller(self) -> bool:
         """Make the agent speak first.
@@ -443,9 +650,9 @@ class CallOrchestrator:
         self._tasks.append(asyncio.create_task(self._send_greeting_kickoff(send_text)))
         return True
 
-    async def _send_greeting_kickoff(self, send_text) -> None:
+    async def _send_greeting_kickoff(self, send_text, text: str = GREETING_KICKOFF_TEXT) -> None:
         try:
-            await send_text(GREETING_KICKOFF_TEXT)
+            await send_text(text)
             logger.info("Sent connect greeting kickoff -- agent opens the call")
         except Exception as exc:  # noqa: BLE001 -- never lose a call over a greeting
             logger.exception("Connect greeting failed; the caller will have to speak first")
@@ -465,6 +672,11 @@ class CallOrchestrator:
         self._caller_phone_number = phone_number or f"unknown-{self._room.name}"
 
     async def _forward_caller_audio_to_gemini(self, track: rtc.Track, holdoff_seconds: float = 0.0) -> None:
+        # PV-DISC-01: nothing the caller says reaches the model until the
+        # opening disclosure has finished. The cost (stated in the
+        # README): a caller talking over the notice is not heard.
+        if self._opening_started:
+            await self._opening_done.wait()
         if holdoff_seconds > 0:
             # Deliberately before the stream is opened, so these frames are
             # never delivered to us at all -- there is nothing to decide
@@ -477,6 +689,7 @@ class CallOrchestrator:
                 pcm16_bytes = bytes(event.frame.data)
                 if self._vad is not None:
                     for speech_event in self._vad.process(pcm16_bytes):
+                        self._mark_caller_activity()
                         if speech_event.kind == "speech_started":
                             self._on_caller_speech_started()
                             self._start_backchannel()
@@ -564,6 +777,12 @@ class CallOrchestrator:
                     # through is what refilled the queue clear_queue() had
                     # just emptied.
                     continue
+                if self._system_clip_playing or self._ai_audio_blocked:
+                    # An orchestrator recording owns the AudioSource (or
+                    # the call is being handed off / ended). Interleaving
+                    # model frames with it would garble both.
+                    continue
+                self._mark_agent_activity()
                 # Gemini is speaking for real now -- the ack was only ever
                 # a bridge across the silence before this moment.
                 self._stop_ack_filler()
@@ -722,6 +941,8 @@ class CallOrchestrator:
         # buffer, and flush it as one labeled line once `finished` marks
         # that utterance complete.
         self._transcript_buffer[chunk.speaker] += chunk.text
+        if chunk.speaker == "caller" and chunk.text:
+            self._mark_caller_activity()
         if (
             chunk.speaker == "caller"
             and chunk.text
@@ -828,35 +1049,97 @@ class CallOrchestrator:
                 payload={"chars": len(completed_text)},
             )
             self._caller_speech_ended_at = None
-        redirect = check_fair_housing(completed_text)
+        self._screen_caller_utterance(completed_text)
+
+    def _screen_caller_utterance(self, raw_text: str) -> None:
+        """Every deterministic check on one finished caller utterance, in
+        priority order. Engine-agnostic: the cascaded fallback emits the
+        same caller TranscriptChunks, so it gets the same screen
+        (PV-AI-10).
+
+        Everything below sees the card-masked text only (PV-PRIV-05)."""
+        text, card_count = mask_card_numbers(raw_text)
+        if card_count:
+            self._on_card_number_detected(text, card_count)
+
+        # PV-DISC-03: a request for a person wins over everything else.
+        if self._deterministic_escalation and detect_escalation_request(text):
+            if self._start_deterministic_escalation("caller_request", "keyword"):
+                return
+
+        if detect_consent_objection(text):
+            # Signal only -- see COMPLIANCE_AND_ESCALATION.md. The caller
+            # was told they can ask for a person; the model can transfer.
+            logger.warning("Caller objected to transcription/recording")
+            log_event("consent_objection_detected", self._room.name, level="WARNING")
+            self._schedule_compliance_event("consent_objection", "caller", text, enforced=False)
+
+        injection = detect_prompt_injection(text)
+        if injection is not None and self._on_prompt_injection(injection, text):
+            return
+
+        redirect = check_fair_housing(text)
         if redirect is None:
             return
         # Recorded in both modes -- the match happened either way, and
         # `enforced` is what differs. Scheduled rather than awaited:
         # this method is synchronous and on the transcript path, so a
         # slow database must not stall the call.
-        self._tasks.append(
-            asyncio.create_task(
-                self._record_compliance_event("caller", completed_text, self._fair_housing_enforce)
-            )
-        )
+        self._schedule_compliance_event("fair_housing", "caller", text, self._fair_housing_enforce)
         if not self._fair_housing_enforce:
-            # Shadow mode: the filter has never run against real caller
-            # audio, because its trigger was never delivered. Record what
-            # it *would* have done so the match rate can be read off a
-            # real call before it is allowed to cut a caller off.
-            logger.warning("Fair Housing match (shadow mode -- not enforcing): %r", completed_text)
+            # Shadow mode (FAIR_HOUSING_ENFORCE=false): record what it
+            # *would* have done. PV-PRIV-01: the utterance itself is not
+            # logged -- the masked copy is in compliance_events.
+            logger.warning("Fair Housing match (shadow mode -- not enforcing), %d chars", len(text))
             log_event(
                 "fair_housing_shadow_match",
                 self._room.name,
-                payload={"text": completed_text},
+                payload={"chars": len(text)},
                 level="WARNING",
             )
             return
         self._stop_ack_filler()  # the redirect is the response; an ack on top would double-speak
         self._start_fair_housing_response(redirect)
 
-    async def _record_compliance_event(self, speaker: str, text: str, enforced: bool) -> None:
+    def _schedule_compliance_event(self, event_type: str, speaker: str, text: str, enforced: bool) -> None:
+        self._tasks.append(
+            asyncio.create_task(self._record_compliance_event(speaker, text, enforced, event_type=event_type))
+        )
+
+    def _on_card_number_detected(self, masked_text: str, count: int) -> None:
+        """PV-PRIV-05. The transcript copies are already masked by the
+        time this runs; what is left is to record it and, once per call,
+        tell the caller to stop. The audio itself already went to the
+        speech model -- that residual is accepted in the threat model."""
+        logger.warning("Caller read out %d payment-card-like number(s); masked in transcript", count)
+        log_event("guardrail_card_number_detected", self._room.name, payload={"count": count}, level="WARNING")
+        self._schedule_compliance_event("pci_card_number", "caller", masked_text, enforced=not self._pan_warning_played)
+        if not self._pan_warning_played:
+            if self._start_system_clip(system_clips.PAN_WARNING, "pan_warning", cut_model_turn=True):
+                self._pan_warning_played = True
+
+    def _on_prompt_injection(self, label: str, text: str) -> bool:
+        """PV-AI-03. Returns True if the call was steered or escalated
+        (so lower-priority checks are skipped)."""
+        self._injection_hits += 1
+        escalate = self._injection_hits >= self._injection_escalate_after
+        logger.warning("Prompt-injection pattern %r on caller utterance (hit %d)", label, self._injection_hits)
+        log_event(
+            "guardrail_prompt_injection",
+            self._room.name,
+            payload={"pattern": label, "hit": self._injection_hits, "escalated": escalate},
+            level="WARNING",
+        )
+        self._schedule_compliance_event("prompt_injection", "caller", text, enforced=escalate)
+        if not escalate:
+            return False
+        if self._start_deterministic_escalation("prompt_injection_repeat", "guardrail"):
+            return True
+        return self._start_system_clip(system_clips.INJECTION_STEER, "injection_steer", cut_model_turn=True)
+
+    async def _record_compliance_event(
+        self, speaker: str, text: str, enforced: bool, event_type: str = "fair_housing"
+    ) -> None:
         """Best-effort: a compliance write must never drop a live call.
 
         A failure here is logged loudly because it means the record the
@@ -864,6 +1147,9 @@ class CallOrchestrator:
         mid-sentence, and the structured log line already emitted is a
         usable fallback.
         """
+        # PV-LOG-02: counted before the DB write so the alert still fires
+        # when persistence is down. Labels carry no transcript text.
+        GUARDRAIL_EVENTS.labels(self._tenant_id, event_type, "true" if enforced else "false").inc()
         if not self._database_url:
             return
         try:
@@ -874,6 +1160,7 @@ class CallOrchestrator:
                 speaker,
                 text,
                 enforced,
+                event_type=event_type,
             )
         except Exception:
             logger.exception("Failed to persist compliance event for call %s", self._room.name)
@@ -925,6 +1212,11 @@ class CallOrchestrator:
 
     def _start_fair_housing_response(self, response: str) -> None:
         if self._fair_housing_response_task is not None and not self._fair_housing_response_task.done():
+            return
+        if self._ai_audio_blocked or self._system_clip_playing:
+            # Another orchestrator recording (or a handoff) already owns
+            # the audio; the model's reply is suppressed by it anyway.
+            logger.info("Fair Housing redirect skipped: another announcement is playing")
             return
         if self._publish_source is None:
             raise RuntimeError("CallOrchestrator must be started before Fair Housing enforcement")
@@ -1019,10 +1311,16 @@ class CallOrchestrator:
         text = self._transcript_buffer[speaker]
         if not text:
             return
+        # PV-PRIV-05: a card number never reaches the in-memory
+        # transcript, the Redis context window, Postgres or the broker
+        # SMS -- masked here, at the one place every line passes through.
+        # Cleared before anything else: screening below can cut the
+        # model's turn, which flushes this same buffer again.
+        self._transcript_buffer[speaker] = ""
+        text, _ = mask_card_numbers(text)
         label = "Caller" if speaker == "caller" else "Agent"
         suffix = " (interrupted)" if interrupted else ""
         self._transcript_lines.append(f"{label}: {text}{suffix}")
-        self._transcript_buffer[speaker] = ""
         line = ContextLine(
             speaker=speaker,
             text=text,
@@ -1042,6 +1340,276 @@ class CallOrchestrator:
                     )
                 )
             )
+        if speaker == "agent":
+            self._screen_agent_utterance(text)
+
+    # ------------------------------------------------------------------
+    # Security controls (2026-12-11): output guardrail, announcements,
+    # deterministic escalation, kill switch, call limits.
+    # ------------------------------------------------------------------
+
+    def _screen_agent_utterance(self, text: str) -> None:
+        """PV-AI-04 (light). The audio for this utterance has already been
+        heard by the time its transcript is complete, so this records the
+        finding; the only spoken action is correcting a denial of AI
+        status (PV-DISC-02), at most MAX_AI_IDENTITY_CORRECTIONS times."""
+        findings = check_agent_output(text)
+        if self._prompt_leak_detector is not None and self._prompt_leak_detector.leaks(text):
+            if not any(finding.category == "prompt_leak" for finding in findings):
+                findings.append(OutputFinding("prompt_leak", "verbatim_prompt_run"))
+        for finding in findings:
+            correct = (
+                finding.category == "ai_identity_denial"
+                and self._ai_identity_corrections < MAX_AI_IDENTITY_CORRECTIONS
+            )
+            logger.warning("Output guardrail: %s/%s on agent utterance", finding.category, finding.label)
+            log_event(
+                "guardrail_agent_output",
+                self._room.name,
+                payload={"category": finding.category, "label": finding.label, "corrected": correct},
+                level="WARNING",
+            )
+            self._schedule_compliance_event(f"output_{finding.category}", "agent", text, enforced=correct)
+            if correct and self._start_system_clip(
+                system_clips.AI_IDENTITY_CORRECTION, "ai_identity_correction", cut_model_turn=True
+            ):
+                self._ai_identity_corrections += 1
+
+    def _record_system_line(self, text: str) -> None:
+        """An orchestrator recording is part of what the caller heard, so
+        it belongs in the transcript exactly like the agent's own speech."""
+        self._transcript_lines.append(f"Agent: {text}")
+        line = ContextLine(speaker="agent", text=text, interrupted=False, timestamp=time.time())
+        self._conversation_lines.append(line)
+        if self._conversation_context is not None:
+            self._tasks.append(
+                asyncio.create_task(
+                    self._conversation_context.append_line(
+                        self._room.name, "agent", text, interrupted=False, timestamp=line.timestamp
+                    )
+                )
+            )
+
+    def _mark_caller_activity(self) -> None:
+        self._last_caller_activity = time.monotonic()
+
+    def _mark_agent_activity(self) -> None:
+        self._last_agent_activity = time.monotonic()
+
+    def _cut_model_audio(self) -> None:
+        """Stop whatever the model (or a filler) is saying right now."""
+        if self._publish_source is not None:
+            self._publish_source.clear_queue()
+        self._flush_transcript_buffer("agent", interrupted=True)
+        self._stop_ack_filler()
+        self._stop_backchannel()
+        if self._active_filler is not None:
+            self._tasks.append(asyncio.create_task(self._active_filler.stop()))
+            self._active_filler = None
+
+    def _start_system_clip(self, clip: SystemClip, reason: str, cut_model_turn: bool) -> bool:
+        """Play a non-terminal announcement. Returns False (and plays
+        nothing) if another announcement or a handoff already owns the
+        audio -- never two recordings on one AudioSource."""
+        if self._publish_source is None or self._ai_audio_blocked:
+            return False
+        if self._system_clip_task is not None and not self._system_clip_task.done():
+            return False
+        if self._fair_housing_response_task is not None and not self._fair_housing_response_task.done():
+            return False
+        if cut_model_turn:
+            # Immediately, not when the clip task first runs: every frame
+            # the model gets out before then is heard.
+            self._suppress_gemini_audio = True
+            self._cut_model_audio()
+        task = asyncio.create_task(self._play_system_clip(clip, reason, cut_model_turn=False))
+        self._system_clip_task = task
+        self._tasks.append(task)
+        return True
+
+    async def _play_system_clip(self, clip: SystemClip, reason: str, cut_model_turn: bool) -> bool:
+        pcm = load_clip_pcm(SYSTEM_AUDIO_DIR / f"{clip.name}.wav")
+        if pcm is None or self._publish_source is None:
+            log_event("system_clip_unavailable", self._room.name, payload={"clip": clip.name}, level="ERROR")
+            return False
+        if cut_model_turn:
+            # Same contract as the Fair Housing redirect: the model's
+            # current turn is replaced, not talked over, and stays muted
+            # until it completes.
+            self._suppress_gemini_audio = True
+            self._cut_model_audio()
+        self._system_clip_playing = True
+        self._agent_speaking = True
+        try:
+            await play_pcm(self._publish_source, pcm)
+        finally:
+            self._system_clip_playing = False
+            self._agent_speaking = False
+            self._mark_agent_activity()
+        self._record_system_line(clip.text)
+        log_event("system_clip_played", self._room.name, payload={"clip": clip.name, "reason": reason})
+        return True
+
+    def _transfer_available(self) -> bool:
+        return (
+            self._lk_api is not None
+            and self._broker_phone_number is not None
+            and self._caller_identity is not None
+        )
+
+    def _on_sip_dtmf(self, sip_dtmf) -> None:
+        digit = getattr(sip_dtmf, "digit", "")
+        self._mark_caller_activity()
+        if digit == "0" and self._deterministic_escalation:
+            logger.info("Caller pressed 0 -- deterministic escalation")
+            self._start_deterministic_escalation("caller_request", "dtmf")
+
+    def _start_deterministic_escalation(self, reason: str, source: str) -> bool:
+        """PV-DISC-03: hand the caller to a person without asking the
+        model. Returns False when no transfer is possible (no broker
+        number configured) -- the model, which heard the same request,
+        then answers it as before."""
+        if self._terminal_action_started or self._transfer_in_progress:
+            return True
+        if not self._transfer_available():
+            logger.warning("Caller asked for a person (%s) but transfer is not configured for this call", source)
+            log_event(
+                "deterministic_escalation_unavailable",
+                self._room.name,
+                payload={"reason": reason, "source": source},
+                level="WARNING",
+            )
+            return False
+        self._begin_terminal_action()
+        self._tasks.append(
+            asyncio.create_task(
+                self._announce_then_transfer(
+                    system_clips.TRANSFER_CONNECTING, reason, source, end_call_on_failure=False
+                )
+            )
+        )
+        return True
+
+    def _begin_terminal_action(self) -> None:
+        self._terminal_action_started = True
+        self._ai_audio_blocked = True
+        self._cancel_fair_housing_response()
+        if self._system_clip_task is not None and not self._system_clip_task.done():
+            self._system_clip_task.cancel()
+        self._cut_model_audio()
+
+    async def _announce(self, clip: SystemClip, reason: str) -> None:
+        # Announcements for a terminal action are not cut by barge-in:
+        # the action happens regardless of what the caller says over it.
+        self._ai_audio_blocked = True
+        await self._play_system_clip(clip, reason, cut_model_turn=False)
+        if self._publish_source is not None:
+            await wait_for_playout(self._publish_source)
+
+    async def _announce_then_transfer(
+        self, clip: SystemClip, reason: str, source: str, end_call_on_failure: bool
+    ) -> None:
+        await self._announce(clip, reason)
+        response = await self._perform_transfer(reason, source)
+        if "error" not in response:
+            return
+        if end_call_on_failure:
+            self._request_call_end(f"{reason}_transfer_failed")
+            return
+        # The caller asked for a person and the transfer failed: give the
+        # conversation back to the model rather than leave dead air.
+        self._terminal_action_started = False
+        self._ai_audio_blocked = False
+
+    async def _announce_then_end(self, clip: SystemClip, reason: str) -> None:
+        await self._announce(clip, reason)
+        self._request_call_end(reason)
+
+    async def _end_or_transfer(
+        self, transfer_clip: SystemClip, goodbye_clip: SystemClip, reason: str
+    ) -> None:
+        """Used by the kill switch and the duration cap: a person if one
+        is configured, otherwise a polite goodbye."""
+        if self._terminal_action_started:
+            return
+        self._begin_terminal_action()
+        if self._transfer_available():
+            await self._announce_then_transfer(transfer_clip, reason, "orchestrator", end_call_on_failure=True)
+        else:
+            await self._announce_then_end(goodbye_clip, reason)
+
+    def _request_call_end(self, reason: str) -> None:
+        if self.call_end_requested.is_set():
+            return
+        self.call_end_reason = reason
+        logger.warning("Orchestrator is ending the call (%s)", reason)
+        log_event("call_end_requested", self._room.name, payload={"reason": reason}, level="WARNING")
+        self.call_end_requested.set()
+
+    async def _watch_kill_switch(self) -> None:
+        """PV-DISC-04: mid-call poll. The dispatch-time check lives in
+        call_session.py; this catches a switch flipped during a call."""
+        while not self._terminal_action_started:
+            await asyncio.sleep(self._kill_switch_poll_seconds)
+            try:
+                disabled, reason = await self._kill_switch_check()
+            except Exception:  # noqa: BLE001 -- the checker is meant not to raise; fail open if it does
+                logger.exception("Kill switch check raised; continuing the call (fail-open)")
+                continue
+            if disabled:
+                logger.error("Kill switch active mid-call (%s) -- handing the call off", reason)
+                log_event("kill_switch_triggered", self._room.name, payload={"reason": reason, "when": "mid_call"}, level="ERROR")
+                await self._end_or_transfer(
+                    system_clips.KILL_SWITCH_TRANSFER, system_clips.KILL_SWITCH_GOODBYE, "kill_switch"
+                )
+                return
+
+    async def _enforce_call_limits(self) -> None:
+        """PV-COST-01: maximum duration (warning, then wrap-up) and the
+        silence timeout (prompt, then goodbye)."""
+        while not self._terminal_action_started:
+            await asyncio.sleep(CALL_LIMITS_TICK_SECONDS)
+            if self._terminal_action_started:
+                return
+            now = time.monotonic()
+            busy = (
+                self._agent_speaking
+                or self._system_clip_playing
+                or self._active_filler is not None
+                or not self._opening_done.is_set()
+            )
+            if self._max_call_seconds:
+                elapsed = now - self._call_started_at
+                if elapsed >= self._max_call_seconds:
+                    log_event("call_limit_reached", self._room.name, payload={"limit": "max_duration"}, level="WARNING")
+                    await self._end_or_transfer(
+                        system_clips.DURATION_END_TRANSFER, system_clips.DURATION_END_GOODBYE, "max_call_duration"
+                    )
+                    return
+                warn_at = self._max_call_seconds - self._duration_warning_lead_seconds
+                # Waits for a gap in the agent's speech rather than
+                # talking over it.
+                if not self._duration_warning_played and elapsed >= warn_at and not busy:
+                    if self._start_system_clip(system_clips.DURATION_WARNING, "duration_warning", cut_model_turn=False):
+                        self._duration_warning_played = True
+            if not self._idle_prompt_seconds:
+                continue
+            if busy:
+                self._mark_agent_activity()
+                continue
+            last_activity = max(self._last_caller_activity, self._last_agent_activity)
+            if self._idle_prompted_at is None:
+                if now - last_activity >= self._idle_prompt_seconds:
+                    if self._start_system_clip(system_clips.IDLE_PROMPT, "idle_prompt", cut_model_turn=False):
+                        self._idle_prompted_at = now
+                        log_event("idle_prompt_played", self._room.name)
+            elif self._last_caller_activity > self._idle_prompted_at:
+                self._idle_prompted_at = None  # the caller answered
+            elif now - last_activity >= self._idle_end_after_prompt_seconds:
+                log_event("call_limit_reached", self._room.name, payload={"limit": "idle"}, level="WARNING")
+                self._begin_terminal_action()
+                await self._announce_then_end(system_clips.IDLE_GOODBYE, "idle_timeout")
+                return
 
     async def _handle_tool_call_event(self, call: ToolCallRequest) -> None:
         """Entry point from the event loop. Runs the tool; the reply is
@@ -1104,7 +1672,9 @@ class CallOrchestrator:
             logger.warning("Tool call %r received but no tool_client configured -- ignoring", call.name)
             return
 
-        logger.info("Tool call: %s(%r)", call.name, call.args)
+        # PV-PRIV-01: argument *values* are caller PII (name, phone,
+        # email, budget) -- only the tool name and argument keys are logged.
+        logger.info("Tool call: %s %s", call.name, summarize_tool_args(call.args))
         started_at = time.monotonic()
 
         # PROP-305: mask latency on slow tool calls (DB queries, calendar
@@ -1165,7 +1735,7 @@ class CallOrchestrator:
             # -- the two look identical in the tool_invocations table.
             payload={
                 "tool_name": call.name,
-                "args": call.args,
+                **summarize_tool_args(call.args),
                 "error": error,
                 "call_id": call.id,
                 "batch_size": call.batch_size,
@@ -1189,19 +1759,38 @@ class CallOrchestrator:
         configured for this call (lk_api/broker_phone_number/caller_identity
         all need to be set -- see __init__)."""
         reason = call.args.get("reason", "")
-        logger.info("Transfer to human agent requested: %r", reason)
-
-        if self._lk_api is None or self._broker_phone_number is None or self._caller_identity is None:
+        if self._transfer_in_progress or self._terminal_action_started:
+            # The orchestrator is already handing this caller off (e.g. a
+            # deterministic escalation on the same request).
+            await self._reply_to_tool_call(call, {"status": "transfer_in_progress"})
+            return
+        if not self._transfer_available():
             logger.warning("Transfer requested but not configured for this call -- lk_api/broker_phone_number/caller_identity missing")
             await self._reply_to_tool_call(call, {"error": "Human transfer is not available for this call"})
             return
+        response = await self._perform_transfer(reason, "model")
+        await self._reply_to_tool_call(call, response)
+
+    async def _perform_transfer(self, reason: str, source: str) -> dict:
+        """The one transfer implementation, for the model's tool call and
+        for every deterministic trigger (PV-DISC-03 keyword/DTMF, PV-AI-03
+        repeat, PV-DISC-04 kill switch, PV-COST-01 duration cap).
+
+        Best-effort pre-transfer SMS to the broker first (a failed SMS
+        does not block the transfer), then LiveKit's
+        TransferSIPParticipant. Returns the response dict the model is
+        given for a tool call."""
+        if not self._transfer_available():
+            return {"error": "Human transfer is not available for this call"}
+        if self._transfer_in_progress:
+            return {"status": "transfer_in_progress"}
+        self._transfer_in_progress = True
+        logger.info("Transfer to human agent requested (source=%s): %r", source, redact_text(reason))
 
         try:
             message_sid = await send_sms(
                 self._broker_phone_number,
-                build_pre_transfer_summary(
-                    self._caller_phone_number, reason, self._last_lead_snapshot, self._transcript_lines
-                ),
+                build_pre_transfer_summary(self._caller_phone_number, reason, self._last_lead_snapshot),
                 from_number=self._sms_sender_number,
             )
             if self._database_url is not None:
@@ -1226,15 +1815,16 @@ class CallOrchestrator:
         except Exception as exc:  # noqa: BLE001 -- always report back to Gemini, even on failure
             logger.exception("SIP transfer to human broker failed")
             response = {"error": str(exc)}
+            self._transfer_in_progress = False
 
         log_event(
             "call_transferred_to_human",
             self._room.name,
-            payload={"reason": reason, "error": response.get("error")},
+            payload={"reason": reason, "source": source, "error": response.get("error")},
             level="ERROR" if "error" in response else "INFO",
         )
         HUMAN_TRANSFERS.labels(tenant_id=self._tenant_id, outcome="error" if "error" in response else "success").inc()
-        await self._reply_to_tool_call(call, response)
+        return response
 
     async def _switch_to_fallback(self) -> bool:
         """PROP-501/502: builds a fresh cascaded fallback session (via the
@@ -1343,5 +1933,15 @@ class CallOrchestrator:
                 )
             except Exception:
                 logger.exception("Failed to save conversation data")
+
+        # PV-PRIV-03: the live context window exists for the call in
+        # progress only. Its 4h TTL was the only thing removing it before;
+        # now it goes the moment the durable (masked) Postgres copy above
+        # has been written -- or the call ended without one.
+        if self._conversation_context is not None:
+            try:
+                await self._conversation_context.clear(self._room.name)
+            except Exception:
+                logger.exception("Failed to clear the Redis conversation context for call %s", self._room.name)
 
         self._telemetry.end()

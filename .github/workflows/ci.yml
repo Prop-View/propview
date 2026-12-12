@@ -23,13 +23,13 @@ jobs:
   lint:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-node@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
         with:
           node-version: 22.14.0
           cache: npm
           cache-dependency-path: dashboard/package-lock.json
-      - uses: astral-sh/setup-uv@v5
+      - uses: astral-sh/setup-uv@d4b2f3b6ecc6e67c4457f6d3e41ec42d3d0fcb86 # v5.4.2
       - run: npm ci
         working-directory: dashboard
       - run: npm run lint
@@ -73,8 +73,8 @@ jobs:
       INTERNAL_SERVICE_TOKEN: ci-test-token
       PLATFORM_OPERATOR_TOKEN: ci-platform-token
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5.6.0
         with:
           python-version: 3.13.13
       - name: Install pinned backend dependencies
@@ -91,7 +91,14 @@ jobs:
         # Not installable from the hash-pinned locks: spaCy models ship as
         # GitHub release assets, not PyPI packages. The orchestrator and
         # compliance suites both call mask_pii(), which loads it lazily.
-        run: python -m spacy download en_core_web_sm
+        # PV-SC-02: pinned by version + sha256, identical to
+        # services/orchestrator/Dockerfile (tests/security enforces it).
+        env:
+          SPACY_MODEL_URL: https://github.com/explosion/spacy-models/releases/download/en_core_web_sm-3.8.0/en_core_web_sm-3.8.0-py3-none-any.whl
+          SPACY_MODEL_SHA256: 1932429db727d4bff3deed6b34cfc05df17794f4a52eeb26cf8928f7c1a0fb85
+        run: |
+          printf 'en_core_web_sm @ %s --hash=sha256:%s\n' "$SPACY_MODEL_URL" "$SPACY_MODEL_SHA256" > "$RUNNER_TEMP/spacy-model.txt"
+          python -m pip install --no-deps --require-hashes -r "$RUNNER_TEMP/spacy-model.txt"
       - name: Apply database migrations
         run: python db/migrations/apply_migrations.py
         env:
@@ -138,11 +145,60 @@ jobs:
         working-directory: services/vap-sidecar
         run: python -m pytest tests -q
 
+      # PV-SC-01: suites that existed but were never run in CI.
+      - name: Run db/migrations tests
+        working-directory: db/migrations
+        run: python -m pytest tests -q
+      - name: Run e2e-voice checker unit tests (no Gemini key needed)
+        working-directory: tests/e2e-voice
+        run: python -m pytest test_scenarios.py -q
+      - name: Run db/ingestion tests (own venv; real-embedding cases skip without GEMINI_API_KEY)
+        run: |
+          python -m venv "$RUNNER_TEMP/ingestion-venv"
+          "$RUNNER_TEMP/ingestion-venv/bin/python" -m pip install --require-hashes -r db/ingestion/requirements.lock
+          "$RUNNER_TEMP/ingestion-venv/bin/python" -m pip install pytest==8.3.5
+          cd db/ingestion && "$RUNNER_TEMP/ingestion-venv/bin/python" -m pytest tests -q
+
+  isolated-suites:
+    # PV-SC-01: suites with their own lock that were never run in CI. Each
+    # gets its own venv so their pins cannot conflict. *_live.py files are
+    # live scripts (CLAUDE.md section 4), not pytest suites.
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        suite: [services/audio-pipeline, services/fallback-pipeline]
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5.6.0
+        with:
+          python-version: 3.13.13
+      - name: Build native resampler
+        if: matrix.suite == 'services/audio-pipeline'
+        run: bash services/audio-pipeline/build.sh
+      - name: Install and test
+        working-directory: ${{ matrix.suite }}
+        run: |
+          python -m pip install --require-hashes -r requirements.lock
+          python -m pip install pytest==8.3.5 pytest-asyncio==0.26.0
+          python -m pytest tests -q --ignore-glob='*_live.py'
+
+  config-lint:
+    # PV-TEL-01/02, PV-SEC-01, PV-INFRA-01/02, PV-SC-01/02 static checks.
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5.6.0
+        with:
+          python-version: 3.13.13
+      - run: python -m pip install pytest==8.3.5 pyyaml==6.0.2 twilio==9.14.0 python-dotenv==1.1.0
+      - run: python -m pytest infra/livekit/tests tests/security -q
+
   dashboard:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-node@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
         with:
           node-version: 22.14.0
           cache: npm
@@ -153,11 +209,14 @@ jobs:
         working-directory: dashboard
       - run: npm run build
         working-directory: dashboard
+      - name: npm audit (PV-SC-01, fail on high/critical)
+        run: npm audit --audit-level=high
+        working-directory: dashboard
 
   docker-build:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
       - name: Build application and job images
         run: |
           docker build -f services/orchestrator/Dockerfile -t propview-worker:ci .
@@ -171,8 +230,8 @@ jobs:
   pip-audit:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5.6.0
         with:
           python-version: 3.13.13
       - run: python -m pip install pip-audit==2.9.0
@@ -187,8 +246,8 @@ jobs:
   terraform-validate:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
-      - uses: hashicorp/setup-terraform@v3
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: hashicorp/setup-terraform@b9cd54a3c349d3f38e8881555d616ced269862dd # v3.1.2
         with:
           terraform_version: 1.9.8
       - run: terraform -chdir=infra/gcp init -backend=false -input=false

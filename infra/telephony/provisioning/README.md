@@ -107,12 +107,35 @@ the dialed number instead. Setting credentials here would make LiveKit
 challenge a call Twilio never answers, failing every inbound call with a
 401.
 
-### Known hardening gap
+### Known hardening gap (addressed in config 2026-12-11, not yet applied)
 
-`allowed_addresses` is empty, so the inbound trunk accepts SIP for this
-number from any source that can reach the LiveKit SIP host. Restricting
-it to Twilio's published origination IP ranges is the right production
-move; left open for the first test calls.
+`allowed_addresses` was empty, so the inbound trunk accepted SIP for this
+number from any source that can reach the LiveKit SIP host.
+`infra/livekit/inbound-trunk.json` now lists Twilio's published signaling
+ranges and requires SRTP (PV-TEL-01/02), and this script now creates
+trunks with Secure Trunking on and refuses any origination URI without
+`;transport=tls`. **The live resources above are unchanged** — the
+origination URL still says `;transport=tcp`. To apply, in one window:
+
+1. update the LiveKit Cloud inbound trunk to the new `allowed_addresses` +
+   `SIP_MEDIA_ENCRYPT_REQUIRE` (and ask LiveKit support to enable
+   `allowed_addresses` enforcement for the project);
+2. set `LIVEKIT_SIP_ORIGINATION_URI="sip:<livekit sip host>;transport=tls"`
+   (quoted) and run `python provision_sip_trunk.py --harden-trunk <TRUNK_SID>`
+   — it sets `secure=True` on the trunk and rewrites every origination URL;
+   it buys nothing;
+3. place a test call. Once Secure Trunking is on, Twilio rejects any
+   non-encrypted call on this trunk, so if step 1 was skipped calls fail.
+
+The softphone test path below uses a Twilio SIP **Domain**, not this
+trunk; nothing here changes it.
+
+Verified 2026-12-11: `infra/livekit/tests/test_trunk_config.py` exercises
+`require_tls_origination_uri` (TLS accepted; `udp`, `tcp`, no transport,
+and `sips:` rejected) with `load_dotenv` stubbed so no real credentials
+load. `trunks.create(secure=...)`, `trunks(sid).update(secure=...)` and
+`origination_urls(sid).update(sip_url=...)` were checked against the
+installed `twilio` 9.14.0 SDK. Not run against the real account.
 
 ### Not covered by this number
 

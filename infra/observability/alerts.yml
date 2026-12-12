@@ -36,3 +36,138 @@ groups:
         annotations:
           summary: Propview is switching calls to the fallback provider
           description: At least one fallback switch occurred in the last five minutes.
+
+  # PV-LOG-02 (2026-12-11): security / abuse signals built only from metrics
+  # the orchestrator already exports (services/orchestrator/metrics.py).
+  # NOTE: no Alertmanager receiver is configured anywhere in this repo yet,
+  # so these fire in Prometheus but notify nobody until one is wired (see
+  # README "Alert delivery"). There is also no guardrail / Fair Housing /
+  # prompt-injection counter to alert on -- that needs a new app metric.
+  - name: propview-security
+    rules:
+      - alert: PropviewToolErrorRatioHigh
+        # Tool Router auth failures (bad INTERNAL_SERVICE_TOKEN / call-token
+        # signature, PV-AUTH-04) surface here as tool-call errors.
+        expr: |
+          sum by (tenant_id) (rate(propview_tool_calls_total{outcome="error"}[10m]))
+            / clamp_min(sum by (tenant_id) (rate(propview_tool_calls_total[10m])), 1e-9) > 0.25
+          and sum by (tenant_id) (increase(propview_tool_calls_total[10m])) > 10
+        for: 10m
+        labels:
+          severity: warning
+          category: security
+        annotations:
+          summary: "Tool-call error ratio above 25% for tenant {{ $labels.tenant_id }}"
+          description: Possible Tool Router auth failure (token/key mismatch or tampering) or a broken dependency.
+
+      - alert: PropviewVerificationCodeBurst
+        # PV-CALLER-01: OTP send/confirm volume per tenant. A burst suggests
+        # SMS bombing or code brute forcing across many calls.
+        expr: |
+          sum by (tenant_id) (increase(propview_tool_calls_total{tool_name=~"send_verification_code|confirm_verification_code"}[15m])) > 30
+        for: 0m
+        labels:
+          severity: warning
+          category: security
+        annotations:
+          summary: "Unusual caller-verification volume for tenant {{ $labels.tenant_id }}"
+          description: More than 30 verification tool calls in 15 minutes.
+
+      - alert: PropviewGuardrailEventSpike
+        # PV-LOG-02 / PV-AI-03/04/07, PV-PRIV-05: compliance/guardrail events
+        # (prompt injection, Fair Housing, card numbers, output checks) from
+        # propview_guardrail_events_total. A spike = an attack campaign or a
+        # model regression; triage per docs/governance/incident-response-plan.md.
+        expr: |
+          sum by (tenant_id, event_type) (increase(propview_guardrail_events_total[15m])) > 10
+        for: 0m
+        labels:
+          severity: warning
+          category: security
+        annotations:
+          summary: "Guardrail events ({{ $labels.event_type }}) spiking for tenant {{ $labels.tenant_id }}"
+          description: More than 10 guardrail events of one type in 15 minutes. Consider the tenant kill switch.
+
+      - alert: PropviewAgentOutputViolation
+        # PV-AI-04 / PV-DISC-02: any agent denial of AI status or prompt leak.
+        expr: |
+          sum by (tenant_id) (increase(propview_guardrail_events_total{event_type=~"output_.*"}[30m])) > 0
+        for: 0m
+        labels:
+          severity: warning
+          category: security
+        annotations:
+          summary: "Agent output guardrail fired for tenant {{ $labels.tenant_id }}"
+          description: Review the call in compliance_events (human-oversight.md, 100% of flagged calls).
+
+      - alert: PropviewCallVolumeAnomaly
+        # Toll-fraud / cost-abuse signal: a tenant's hourly calls exceed 3x
+        # the same hour last week (and at least 20 calls).
+        expr: |
+          sum by (tenant_id) (increase(propview_calls_started_total[1h]))
+            > 3 * sum by (tenant_id) (increase(propview_calls_started_total[1h] offset 1w))
+          and sum by (tenant_id) (increase(propview_calls_started_total[1h])) > 20
+        for: 15m
+        labels:
+          severity: warning
+          category: security
+        annotations:
+          summary: "Call volume anomaly for tenant {{ $labels.tenant_id }}"
+          description: Hourly inbound calls are more than 3x last week's level.
+
+      - alert: PropviewLongCalls
+        # Calls longer than 30 minutes (the top histogram bucket) are a
+        # cost-abuse pattern (e.g. a bot holding the line open).
+        expr: |
+          sum by (tenant_id) (increase(propview_call_duration_seconds_count[1h]))
+            - sum by (tenant_id) (increase(propview_call_duration_seconds_bucket{le="1800"}[1h])) > 0
+        for: 0m
+        labels:
+          severity: warning
+          category: security
+        annotations:
+          summary: "Calls over 30 minutes for tenant {{ $labels.tenant_id }}"
+          description: One or more calls exceeded 30 minutes in the last hour.
+
+      - alert: PropviewActiveCallsHigh
+        expr: sum(propview_active_calls) > 50
+        for: 10m
+        labels:
+          severity: warning
+          category: security
+        annotations:
+          summary: More than 50 concurrent calls across all workers
+          description: Possible flood of inbound calls; check SIP trunk allowlist and per-tenant volume.
+
+      - alert: PropviewHumanTransferSpike
+        # Transfers dial an external number, so a spike is a toll-fraud signal.
+        expr: sum by (tenant_id) (increase(propview_human_transfers_total[1h])) > 20
+        for: 0m
+        labels:
+          severity: warning
+          category: security
+        annotations:
+          summary: "Human transfer spike for tenant {{ $labels.tenant_id }}"
+          description: More than 20 broker transfers in an hour.
+
+      - alert: PropviewOrchestratorErrorSpike
+        expr: sum(rate(propview_errors_total[5m])) > 5 * sum(rate(propview_errors_total[1h] offset 1d)) and sum(rate(propview_errors_total[5m])) > 0.5
+        for: 5m
+        labels:
+          severity: critical
+          category: security
+        annotations:
+          summary: Orchestrator error rate is 5x yesterday's baseline
+          description: Sudden error spike across all tenants.
+
+      - alert: PropviewWorkerMetricsDown
+        # Also catches a worker that stopped exporting (crash, drain gone
+        # wrong). Fires only where Prometheus actually scrapes the worker.
+        expr: up{job="propview-orchestrator"} == 0
+        for: 5m
+        labels:
+          severity: warning
+          category: availability
+        annotations:
+          summary: "Worker metrics target {{ $labels.instance }} is down"
+          description: Prometheus cannot scrape the call worker's /metrics endpoint.

@@ -79,7 +79,11 @@ async def main() -> None:
 
     session_store = SessionStore(redis_url="redis://localhost:6379")
     fake_gemini = FakeGeminiSession()
-    orchestrator = CallOrchestrator(room=agent_room, gemini_session=fake_gemini, session_store=session_store)
+    orchestrator = CallOrchestrator(
+        # These scripts measure audio timing; the ~14s PV-DISC-01 opening
+        # (covered by tests/test_disclosure_logged.py) would only delay them.
+        opening_disclosure=False,
+        room=agent_room, gemini_session=fake_gemini, session_store=session_store)
     await orchestrator.start()
 
     session = await session_store.get_session(agent_room.name)

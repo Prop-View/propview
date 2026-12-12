@@ -13,10 +13,18 @@ from pydantic import BaseModel, Field, field_validator
 
 from account_auth import create_token, hash_password, hash_token, verify_password
 from audit import write_audit
-from auth import AuthPrincipal, require_owner, require_tenant_auth
+from auth import AuthPrincipal, mfa_required_for_owners, require_owner, require_tenant_auth
 from db import tenant_connection
 from email_provider import EmailDeliveryError, send_email
-from rate_limit import request_rate_limited, rate_limited
+from mfa import MFA_CODE_PATTERN, verify_second_factor
+from password_policy import ensure_acceptable_password
+from rate_limit import (
+    clear_account_failures,
+    ensure_account_not_locked,
+    rate_limited,
+    record_account_failure,
+    request_rate_limited,
+)
 
 router = APIRouter()
 
@@ -36,9 +44,22 @@ def _validated_email(value: str) -> str:
 
 
 def _dashboard_url(path: str, **params: str) -> str:
+    """Account-email link. The API only ever accepts these tokens in a POST
+    body. PV-AUTH-02: with ACCOUNT_LINK_TOKEN_IN_FRAGMENT=true the token is
+    put in the URL fragment (#token=...), which browsers never send to a
+    server or in a Referer header. Default false because the dashboard
+    (dashboard/src/pages/AccountPages.jsx) still reads ?token= from the
+    query string; flip it once the dashboard reads the fragment."""
     base = os.environ.get("DASHBOARD_BASE_URL", "http://localhost:5173").rstrip("/")
+    token = params.pop("token", None)
+    in_fragment = os.environ.get("ACCOUNT_LINK_TOKEN_IN_FRAGMENT", "false").strip().lower() in {"1", "true", "yes"}
+    if token is not None and not in_fragment:
+        params["token"] = token
     query = "&".join(f"{quote(key)}={quote(value)}" for key, value in params.items())
-    return f"{base}{path}?{query}"
+    url = f"{base}{path}?{query}"
+    if token is not None and in_fragment:
+        url += f"#token={quote(token)}"
+    return url
 
 
 async def _send_account_email(recipient: str, subject: str, body: str) -> None:
@@ -73,6 +94,9 @@ class LoginRequest(BaseModel):
     tenant_slug: str = Field(pattern=r"^[a-z0-9][a-z0-9-]{0,62}$")
     email: str
     password: str = Field(min_length=1, max_length=256)
+    # PV-AUTH-01: required (one of the two) once the account has MFA on.
+    mfa_code: str | None = Field(default=None, pattern=MFA_CODE_PATTERN)
+    recovery_code: str | None = Field(default=None, min_length=8, max_length=64)
 
     @field_validator("email")
     @classmethod
@@ -126,6 +150,7 @@ class TeamAcceptRequest(BaseModel):
 @router.post("/auth/signup", dependencies=[Depends(request_rate_limited(budget="signup"))])
 async def signup(request: SignupRequest):
     tenant_id = request.tenant_slug
+    ensure_acceptable_password(request.password, email=request.email, tenant_slug=tenant_id)
     token = create_token()
     expires_at = datetime.now(timezone.utc) + timedelta(hours=24)
     password_hash = hash_password(request.password)
@@ -163,8 +188,20 @@ async def signup(request: SignupRequest):
                 conn, tenant_id, "account.signup_requested", user_id,
                 "account_user", user_id, {"role": "owner"},
             )
-    except asyncpg.UniqueViolationError as exc:
-        raise HTTPException(status_code=409, detail="Tenant slug or account already exists") from exc
+    except asyncpg.UniqueViolationError:
+        # PV-AUTH-01: no slug enumeration. The response is identical to a
+        # successful signup; only the inbox owner learns the ID was taken.
+        await _send_account_email(
+            request.email,
+            "Your Propview signup",
+            (
+                f"Hello {request.owner_name.strip()},\n\nWe could not create a workspace with the "
+                "ID you chose because it is not available. Sign up again with a different "
+                "workspace ID, or sign in if you already have an account.\n\n"
+                "If you did not request this, you can ignore this email."
+            ),
+        )
+        return {"tenant_slug": tenant_id, "status": "verification_required"}
 
     verify_url = _dashboard_url("/verify-email", tenant=tenant_id, token=token)
     await _send_account_email(
@@ -255,10 +292,16 @@ async def resend_verification(tenant_id: str, request: PasswordResetRequest):
 
 @router.post("/auth/login", dependencies=[Depends(request_rate_limited(budget="login"))])
 async def login(request: LoginRequest):
+    # PV-AUTH-01: per-account throttle (in addition to the per-IP budget on
+    # this route). Checked before the password so a locked account cannot
+    # be probed; identical for existing and non-existent accounts.
+    await ensure_account_not_locked(request.tenant_slug, request.email)
+    failure: tuple[int, str] | None = None
     async with tenant_connection(request.tenant_slug) as conn:
         user = await conn.fetchrow(
             """
-            SELECT id, email, display_name, role, password_hash, is_active, email_verified_at
+            SELECT id, email, display_name, role, password_hash, is_active,
+                   email_verified_at, mfa_enabled_at
             FROM account_users
             WHERE tenant_id = $1 AND email = $2
             """,
@@ -268,12 +311,32 @@ async def login(request: LoginRequest):
         stored_hash = user["password_hash"] if user is not None else _DUMMY_PASSWORD_HASH
         password_matches = verify_password(stored_hash, request.password)
         if user is None or not password_matches:
-            raise HTTPException(status_code=401, detail="Invalid email or password")
-        if not user["is_active"]:
+            failure = (401, "Invalid email or password")
+        elif not user["is_active"]:
             raise HTTPException(status_code=403, detail="Account is disabled")
-        if user["email_verified_at"] is None:
+        elif user["email_verified_at"] is None:
             raise HTTPException(status_code=403, detail="Verify your email before signing in")
+        elif user["mfa_enabled_at"] is not None:
+            if not request.mfa_code and not request.recovery_code:
+                # Password was right; the client must now ask for the code.
+                raise HTTPException(status_code=401, detail="mfa_required")
+            if await verify_second_factor(
+                conn, request.tenant_slug, user["id"], request.mfa_code, request.recovery_code
+            ) is None:
+                failure = (401, "Invalid MFA code")
+    if failure is not None:
+        await record_account_failure(request.tenant_slug, request.email)
+        if user is not None:
+            async with tenant_connection(request.tenant_slug) as conn:
+                await write_audit(
+                    conn, request.tenant_slug, "account.login_failed", user["id"],
+                    "account_user", user["id"],
+                    {"reason": "mfa" if failure[1] == "Invalid MFA code" else "password"},
+                )
+        raise HTTPException(status_code=failure[0], detail=failure[1])
+    await clear_account_failures(request.tenant_slug, request.email)
 
+    async with tenant_connection(request.tenant_slug) as conn:
         token = create_token()
         expires_at = datetime.now(timezone.utc) + SESSION_TTL
         await conn.execute(
@@ -288,7 +351,7 @@ async def login(request: LoginRequest):
         )
         await write_audit(
             conn, request.tenant_slug, "account.login", user["id"],
-            "account_user", user["id"],
+            "account_user", user["id"], {"mfa": user["mfa_enabled_at"] is not None},
         )
     return {
         "access_token": token,
@@ -299,7 +362,13 @@ async def login(request: LoginRequest):
             "email": user["email"],
             "display_name": user["display_name"],
             "role": user["role"],
+            "mfa_enabled": user["mfa_enabled_at"] is not None,
         },
+        # PV-AUTH-01: when true, every route except MFA enrollment answers
+        # 403 "mfa_enrollment_required" until the owner enrolls.
+        "mfa_enrollment_required": (
+            user["role"] == "owner" and user["mfa_enabled_at"] is None and mfa_required_for_owners()
+        ),
     }
 
 
@@ -349,6 +418,7 @@ async def request_password_reset(request: PasswordResetRequest):
 
 @router.post("/auth/password-reset/confirm", dependencies=[Depends(request_rate_limited(budget="password-reset"))])
 async def confirm_password_reset(request: PasswordResetConfirmRequest):
+    ensure_acceptable_password(request.password, tenant_slug=request.tenant_slug)
     async with tenant_connection(request.tenant_slug) as conn:
         row = await conn.fetchrow(
             """
@@ -561,6 +631,7 @@ async def resend_team_invitation(
     dependencies=[Depends(request_rate_limited(budget="team-accept"))],
 )
 async def accept_team_invitation(tenant_id: str, request: TeamAcceptRequest):
+    ensure_acceptable_password(request.password, tenant_slug=tenant_id)
     async with tenant_connection(tenant_id) as conn:
         row = await conn.fetchrow(
             """

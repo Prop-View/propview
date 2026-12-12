@@ -12,7 +12,9 @@ import asyncio
 import hashlib
 import hmac
 import json
+import time
 from datetime import datetime, timedelta, timezone
+from urllib.parse import urlparse, urlunparse
 
 import httpx
 from cryptography.fernet import InvalidToken
@@ -20,7 +22,7 @@ from cryptography.fernet import InvalidToken
 from crypto import decrypt
 from db import get_pool, tenant_connection
 from email_provider import EmailDeliveryError, send_email
-from webhooks import validate_webhook_url
+from webhooks import resolve_webhook_addresses
 
 MAX_ATTEMPTS = 8
 LEASE_SECONDS = 120
@@ -100,25 +102,58 @@ async def _finish_webhook(
         )
 
 
+def sign_webhook(secret: str, body: bytes, timestamp: int) -> dict[str, str]:
+    """PV-APPSEC-03 signature headers.
+
+    X-Propview-Webhook-Signature: t=<unix seconds>,v1=<hex HMAC-SHA256 of
+    "<t>." + body> -- receivers should recompute it and reject deliveries
+    whose t is more than 5 minutes from their clock (replay window).
+    X-Propview-Signature: sha256=<hex HMAC-SHA256 of body> -- the original
+    untimestamped header, kept for receivers built before 2026-12-11;
+    deprecated (replayable).
+    """
+    legacy = hmac.new(secret.encode(), body, hashlib.sha256).hexdigest()
+    timestamped = hmac.new(secret.encode(), f"{timestamp}.".encode() + body, hashlib.sha256).hexdigest()
+    return {
+        "X-Propview-Signature": f"sha256={legacy}",
+        "X-Propview-Webhook-Signature": f"t={timestamp},v1={timestamped}",
+        "X-Propview-Timestamp": str(timestamp),
+    }
+
+
+def pinned_request(target_url: str) -> tuple[str, dict[str, str], dict[str, str]]:
+    """Resolve + validate once, then connect to that exact IP. The Host
+    header and TLS SNI/certificate verification still use the hostname, so
+    HTTPS verification is unchanged; only the DNS lookup is not repeated."""
+    parsed = urlparse(target_url)
+    address = resolve_webhook_addresses(target_url)[0]
+    host = f"[{address}]" if address.version == 6 else str(address)
+    netloc = host + (f":{parsed.port}" if parsed.port else "")
+    pinned = urlunparse(parsed._replace(netloc=netloc))
+    host_header = parsed.hostname + (f":{parsed.port}" if parsed.port else "")
+    return pinned, {"Host": host_header}, {"sni_hostname": parsed.hostname}
+
+
 async def _deliver_webhook(client: httpx.AsyncClient, tenant_id: str, delivery) -> None:
     attempt = delivery["attempts"] + 1
     try:
-        validate_webhook_url(delivery["target_url"])
+        url, host_headers, extensions = pinned_request(delivery["target_url"])
         payload = delivery["payload"]
         body = payload.encode() if isinstance(payload, str) else json.dumps(
             payload, separators=(",", ":"), ensure_ascii=False
         ).encode()
         secret = decrypt(delivery["encrypted_signing_secret"])
-        signature = hmac.new(secret.encode(), body, hashlib.sha256).hexdigest()
         response = await client.post(
-            delivery["target_url"],
+            url,
             content=body,
             headers={
                 "Content-Type": "application/json",
                 "X-Propview-Event": delivery["event_name"],
                 "X-Propview-Delivery": str(delivery["id"]),
-                "X-Propview-Signature": f"sha256={signature}",
+                **host_headers,
+                **sign_webhook(secret, body, int(time.time())),
             },
+            extensions=extensions,
         )
         ok = 200 <= response.status_code < 300
         await _finish_webhook(

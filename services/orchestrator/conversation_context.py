@@ -19,15 +19,53 @@ in-progress chunk buffer up to that instant is flushed here as the
 truncated utterance (tagged interrupted=True), and the buffer is reset
 so later, unrelated chunks don't bleed onto it. See
 CallOrchestrator._flush_transcript_buffer.
+
+PV-PRIV-03 (2026-12-11): this key used to hold the raw transcript --
+names, numbers, emails -- readable by anything with Redis access for up
+to four hours after the call. Now every line is PII-masked before it is
+written (payment-card numbers by the deterministic Luhn detector, then
+Presidio, the same masking conversation_store.py applies to Postgres),
+and the orchestrator deletes the key at call end (CallOrchestrator.aclose)
+instead of leaving it to the TTL, which remains only as a safety net for
+a worker that dies mid-call.
+
+Masking runs on one dedicated worker thread, not the event loop: spaCy
+NER is CPU work, and this loop also carries the call's real-time audio.
+A single thread also keeps Presidio from being entered concurrently.
 """
 
 from __future__ import annotations
 
+import asyncio
 import json
+import sys
 import time
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import asdict, dataclass
+from pathlib import Path
 
 import redis.asyncio as redis
+
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "compliance"))
+from guardrails import mask_card_numbers  # noqa: E402
+from pii_masking import mask_pii  # noqa: E402
+
+from log_redaction import EMAIL_RE, PHONE_RE  # noqa: E402
+
+_MASK_EXECUTOR = ThreadPoolExecutor(max_workers=1, thread_name_prefix="context-pii-mask")
+
+
+async def mask_line_text(text: str) -> str:
+    """The masked form of one transcript line, as stored in Redis."""
+    text, _ = mask_card_numbers(text)
+    if not text:
+        return text
+    # Deterministic pass first: Presidio's phone recognizer validates
+    # numbers and skips ones it considers implausible (e.g. 555-01xx),
+    # which is exactly the wrong failure mode for a minimisation control.
+    text = PHONE_RE.sub("<PHONE_NUMBER>", text)
+    text = EMAIL_RE.sub("<EMAIL_ADDRESS>", text)
+    return await asyncio.get_running_loop().run_in_executor(_MASK_EXECUTOR, mask_pii, text)
 
 DEFAULT_TTL_SECONDS = 4 * 60 * 60  # matches SessionStore's safety-net expiry
 KEY_PREFIX = "call_context:"
@@ -67,7 +105,7 @@ class ConversationContextStore:
         key = KEY_PREFIX + call_id
         line = ContextLine(
             speaker=speaker,
-            text=text,
+            text=await mask_line_text(text),
             interrupted=interrupted,
             timestamp=time.time() if timestamp is None else timestamp,
         )

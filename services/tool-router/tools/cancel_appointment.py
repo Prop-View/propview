@@ -17,9 +17,11 @@ from pathlib import Path
 from zoneinfo import ZoneInfo
 
 import asyncpg
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, ConfigDict, Field
 
+from redis_client import get_redis_client
 from tools._appointment_context import resolve_appointment
+from tools._caller_verification import is_caller_verified, verification_required
 from tools._calendar_context import CalendarNotConfiguredError, get_calendar_client
 from tools._lead_context import ensure_contact_and_lead
 from tools._tenant_settings import get_tenant_operational_settings
@@ -28,8 +30,12 @@ sys.path.append(str(Path(__file__).resolve().parent.parent.parent / "scheduling"
 
 
 class CancelAppointmentArgs(BaseModel):
+    model_config = ConfigDict(extra="forbid")  # PV-AI-05
+
     appointment_id: int | None = Field(
         None,
+        ge=1,
+        le=2**63 - 1,
         description=(
             "Which appointment to cancel. Omit it when the caller has only one booked -- "
             "the tool finds it. Supply it only after the tool has come back with "
@@ -37,17 +43,36 @@ class CancelAppointmentArgs(BaseModel):
             "they mean."
         ),
     )
+    # PV-AI-05: a spoken yes is required before anything changes. The
+    # first call (confirmed omitted/false) returns confirmation_required
+    # with what would change, for the agent to read back.
+    confirmed: bool = Field(
+        False,
+        description=(
+            "Set true ONLY after you have read the exact change back to the caller and they "
+            "clearly said yes. Omit it (or false) on the first call: the tool then returns "
+            "confirmation_required with the details to read back, and changes nothing."
+        ),
+    )
 
 
 async def cancel_appointment(
     connection: asyncpg.Connection,
     args: CancelAppointmentArgs,
-    tenant_id: str = "default",
+    *,
+    tenant_id: str,
+    call_id: str | None = None,
     caller_phone_number: str | None = None,
     lead_id: int | None = None,
 ) -> dict:
     if not caller_phone_number:
         raise ValueError("caller_phone_number is required to cancel an appointment")
+
+    # PV-CALLER-01: caller ID is spoofable, so it never authorises this on
+    # its own. Checked before the appointment lookup, so an unverified
+    # caller can't even learn whether this number has a booking.
+    if not await is_caller_verified(get_redis_client(), tenant_id, call_id, caller_phone_number):
+        return verification_required("cancelled")
 
     contact_id, _ = await ensure_contact_and_lead(connection, tenant_id, caller_phone_number, lead_id)
     resolved = await resolve_appointment(connection, tenant_id, contact_id, args.appointment_id)
@@ -58,6 +83,19 @@ async def cancel_appointment(
             "cancelled": False,
             "needs_disambiguation": True,
             "appointments": [a.to_dict(tz) for a in resolved],
+        }
+
+    if not args.confirmed:
+        return {
+            "cancelled": False,
+            "confirmation_required": True,
+            "appointment_id": resolved.id,
+            "scheduled_at": resolved.scheduled_at.astimezone(tz).isoformat(),
+            "message": (
+                "Nothing has been cancelled. Read this visit back to the caller and ask them to "
+                "confirm; only if they clearly say yes, call cancel_appointment again with "
+                "confirmed=true and this appointment_id."
+            ),
         }
 
     # Calendar first, database second. The other order can leave a row

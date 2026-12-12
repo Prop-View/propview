@@ -11,7 +11,7 @@ from fastapi import APIRouter, Depends, HTTPException, Query
 from pydantic import BaseModel, Field, field_validator
 
 from audit import write_audit
-from auth import AuthPrincipal, require_owner
+from auth import AuthPrincipal, require_owner, require_owner_recent_reauth
 from crypto import encrypt
 from db import tenant_connection
 from rate_limit import rate_limited
@@ -25,7 +25,12 @@ SUPPORTED_EVENTS = {
 }
 
 
-def validate_webhook_url(value: str) -> str:
+def resolve_webhook_addresses(value: str) -> list:
+    """Validate a webhook URL and return the public IPs its host resolves
+    to (all of them must be global). Used at registration and, by
+    event_dispatcher, at delivery time to pin the connection to the exact
+    address that was checked (PV-APPSEC-03: closes the DNS-rebinding
+    window between check and connect)."""
     parsed = urlparse(value)
     if (
         parsed.scheme != "https"
@@ -44,6 +49,11 @@ def validate_webhook_url(value: str) -> str:
         raise ValueError("Webhook host could not be resolved") from exc
     if not addresses or any(not address.is_global for address in addresses):
         raise ValueError("Webhook host must resolve only to public IP addresses")
+    return sorted(addresses, key=lambda address: (address.version, int(address)))
+
+
+def validate_webhook_url(value: str) -> str:
+    resolve_webhook_addresses(value)
     return value
 
 
@@ -110,13 +120,14 @@ async def list_webhooks(tenant_id: str):
 
 @router.post(
     "/admin/tenants/{tenant_id}/webhooks",
-    dependencies=[Depends(require_owner), Depends(rate_limited(budget="webhook-write"))],
+    dependencies=[Depends(require_owner_recent_reauth), Depends(rate_limited(budget="webhook-write"))],
 )
 async def create_webhook(
     tenant_id: str,
     request: WebhookCreateRequest,
-    principal: AuthPrincipal = Depends(require_owner),
+    principal: AuthPrincipal = Depends(require_owner_recent_reauth),
 ):
+    """Returns the signing secret once -> PV-AUTH-02 recent re-auth."""
     signing_secret = secrets.token_urlsafe(32)
     async with tenant_connection(tenant_id) as conn:
         webhook_id = await conn.fetchval(
@@ -256,12 +267,12 @@ async def disable_webhook(
 
 @router.post(
     "/admin/tenants/{tenant_id}/webhooks/{webhook_id}/rotate-secret",
-    dependencies=[Depends(require_owner), Depends(rate_limited(budget="webhook-write"))],
+    dependencies=[Depends(require_owner_recent_reauth), Depends(rate_limited(budget="webhook-write"))],
 )
 async def rotate_webhook_secret(
     tenant_id: str,
     webhook_id: int,
-    principal: AuthPrincipal = Depends(require_owner),
+    principal: AuthPrincipal = Depends(require_owner_recent_reauth),
 ):
     signing_secret = secrets.token_urlsafe(32)
     async with tenant_connection(tenant_id) as conn:

@@ -39,6 +39,17 @@ sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "vap-sidecar"))
 sys.path.append(str(Path(__file__).resolve().parent.parent / "fallback-pipeline"))
 
 from livekit import api, rtc  # noqa: E402
+import redis.asyncio as redis_asyncio  # noqa: E402
+
+import log_redaction  # noqa: E402
+
+# PV-PRIV-01: every log record in a call process is redacted from here on
+# (both entrypoints import this module before handling a call).
+log_redaction.install()
+
+import system_clips  # noqa: E402
+from human_transfer import transfer_to_broker  # noqa: E402
+from kill_switch import DEFAULT_POLL_SECONDS, is_ai_disabled  # noqa: E402
 
 from conversation_context import ConversationContextStore  # noqa: E402
 from call_lifecycle import WorkerDraining, active_call_count, register_active_call, unregister_active_call  # noqa: E402
@@ -53,6 +64,7 @@ from system_prompt import build_system_prompt  # noqa: E402
 from tool_client import ToolRouterClient  # noqa: E402
 from vap_processor import DEFAULT_MIN_SPEECH_DURATION_MS, SpeechActivityDetector  # noqa: E402
 from tenant_settings import get_tenant_call_settings  # noqa: E402
+from telemetry import log_event  # noqa: E402
 
 sys.path.append(str(Path(__file__).resolve().parent.parent / "scheduling"))
 from usage_metering import record_usage_event  # noqa: E402
@@ -72,11 +84,22 @@ ENABLE_PREDICTIVE_BARGE_IN = os.environ.get("ENABLE_PREDICTIVE_BARGE_IN", "true"
 # only with a real call to show the false positives have not returned.
 # See vap_processor.DEFAULT_MIN_SPEECH_DURATION_MS for the full reasoning.
 VAP_MIN_SPEECH_MS = int(os.environ.get("VAP_MIN_SPEECH_MS", DEFAULT_MIN_SPEECH_DURATION_MS))
-# Off by default: the deterministic Fair Housing filter has never run
-# against real caller audio, so it logs its matches rather than cutting
-# the agent off. Set FAIR_HOUSING_ENFORCE=true once a real call's
-# shadow-mode log shows it matching the right things.
-FAIR_HOUSING_ENFORCE = os.environ.get("FAIR_HOUSING_ENFORCE", "").strip().lower() in {"1", "true", "yes"}
+# PV-AI-07 (2026-12-11): ON by default -- the redirect replaces the
+# agent's reply to a steering question. Was off (shadow/log-only) because
+# the filter had never run against real caller audio; set
+# FAIR_HOUSING_ENFORCE=false to return to shadow mode for measurement.
+FAIR_HOUSING_ENFORCE = os.environ.get("FAIR_HOUSING_ENFORCE", "true").strip().lower() not in {"0", "false", "no", "off"}
+# PV-COST-01: hard cap on one call (spoken warning WARNING_LEAD seconds
+# before, then transfer-or-goodbye) and the caller-silence timeout
+# (prompt, then goodbye). 0 disables either.
+MAX_CALL_SECONDS = float(os.environ.get("MAX_CALL_SECONDS", "1200"))
+CALL_DURATION_WARNING_SECONDS = float(os.environ.get("CALL_DURATION_WARNING_SECONDS", "60"))
+IDLE_PROMPT_SECONDS = float(os.environ.get("IDLE_PROMPT_SECONDS", "60"))
+IDLE_END_AFTER_PROMPT_SECONDS = float(os.environ.get("IDLE_END_AFTER_PROMPT_SECONDS", "20"))
+# PV-AI-03
+INJECTION_ESCALATE_AFTER = int(os.environ.get("INJECTION_ESCALATE_AFTER", "3"))
+# PV-DISC-04
+KILL_SWITCH_POLL_SECONDS = float(os.environ.get("KILL_SWITCH_POLL_SECONDS", str(DEFAULT_POLL_SECONDS)))
 # PROP-501/502 -- all three unset skips the cascaded fallback entirely (a
 # session error/latency spike just ends the call, as it did before this existed).
 DEEPGRAM_API_KEY = os.environ.get("DEEPGRAM_API_KEY")
@@ -170,9 +193,64 @@ async def _run_orchestrator_on_room(room: rtc.Room, tenant_id: str) -> None:
         lambda participant: call_ended.set() if not room.remote_participants else None,
     )
 
+    # PV-DISC-04: checked before a Gemini session (or anything else that
+    # costs money or talks to the caller) is created.
+    kill_switch_redis = redis_asyncio.from_url(REDIS_URL, socket_connect_timeout=2, socket_timeout=2)
+
+    async def kill_switch_check() -> tuple[bool, str]:
+        return await is_ai_disabled(kill_switch_redis, tenant_id)
+
+    try:
+        disabled, reason = await kill_switch_check()
+        if disabled:
+            tenant_settings = await get_tenant_call_settings(tenant_id, DATABASE_URL)
+            await handle_disabled_call(room, tenant_id, tenant_settings.broker_transfer_number, reason)
+            return
+        await _run_enabled_call(room, tenant_id, call_ended, kill_switch_check)
+    finally:
+        await kill_switch_redis.aclose()
+
+
+async def handle_disabled_call(
+    room: rtc.Room, tenant_id: str, broker_phone_number: str | None, reason: str
+) -> None:
+    """PV-DISC-04 at dispatch: the AI is off for this tenant (or
+    globally). Play the fixed notice, then a person if the tenant has a
+    broker number, otherwise end the call. No Gemini session is opened."""
+    logger.error("Kill switch active at dispatch for tenant %r (%s)", tenant_id, reason)
+    log_event("kill_switch_triggered", room.name, tenant_id=tenant_id, payload={"reason": reason, "when": "dispatch"}, level="ERROR")
+    caller = next(
+        (p for p in room.remote_participants.values() if p.kind == rtc.ParticipantKind.PARTICIPANT_KIND_SIP),
+        next(iter(room.remote_participants.values()), None),
+    )
+    transfer = broker_phone_number is not None and caller is not None
+    clip = system_clips.KILL_SWITCH_TRANSFER if transfer else system_clips.KILL_SWITCH_GOODBYE
+    lk_api = api.LiveKitAPI(LIVEKIT_URL, LIVEKIT_API_KEY, LIVEKIT_API_SECRET)
+    try:
+        source = rtc.AudioSource(sample_rate=system_clips.SAMPLE_RATE_HZ, num_channels=1)
+        track = rtc.LocalAudioTrack.create_audio_track("agent-voice", source)
+        await room.local_participant.publish_track(
+            track, rtc.TrackPublishOptions(source=rtc.TrackSource.SOURCE_MICROPHONE)
+        )
+        pcm = system_clips.load_clip_pcm(clip.path)
+        if pcm is not None:
+            await system_clips.play_pcm(source, pcm)
+            await system_clips.wait_for_playout(source)
+        if transfer:
+            try:
+                await transfer_to_broker(lk_api, room.name, caller.identity, broker_phone_number)
+                return
+            except Exception:
+                logger.exception("Kill-switch transfer failed; ending the call")
+        await lk_api.room.delete_room(api.DeleteRoomRequest(room=room.name))
+    finally:
+        await lk_api.aclose()
+
+
+async def _run_enabled_call(room: rtc.Room, tenant_id: str, call_ended: asyncio.Event, kill_switch_check) -> None:
     session_store = SessionStore(redis_url=REDIS_URL)
     conversation_context = ConversationContextStore(redis_url=REDIS_URL)
-    tool_client = ToolRouterClient(base_url=TOOL_ROUTER_URL, tenant_id=tenant_id)
+    tool_client = ToolRouterClient(base_url=TOOL_ROUTER_URL, tenant_id=tenant_id, call_id=room.name)
     remote_tools = await tool_client.fetch_gemini_tools()
     gemini_tools = build_gemini_tools(remote_tools)
 
@@ -195,14 +273,15 @@ async def _run_orchestrator_on_room(room: rtc.Room, tenant_id: str) -> None:
     )
     health_monitor = HealthMonitor(latency_threshold_ms=FALLBACK_LATENCY_THRESHOLD_MS) if fallback_session_factory else None
 
+    # The tenant's zone, not the server's: the prompt renders the
+    # current time in it so the agent can resolve "tomorrow" and "in
+    # half an hour" instead of guessing (it guessed six hours wrong
+    # on the 2026-12-08 test call).
+    system_instruction = build_system_prompt(
+        agency_name, greeting=tenant_settings.greeting, time_zone=tenant_settings.time_zone
+    )
     async with _create_gemini_session(
-        # The tenant's zone, not the server's: the prompt renders the
-        # current time in it so the agent can resolve "tomorrow" and "in
-        # half an hour" instead of guessing (it guessed six hours wrong
-        # on the 2026-12-08 test call).
-        system_instruction=build_system_prompt(
-            agency_name, greeting=tenant_settings.greeting, time_zone=tenant_settings.time_zone
-        ),
+        system_instruction=system_instruction,
         tools=gemini_tools,
         voice_name=tenant_settings.voice_name,
     ) as gemini_session:
@@ -228,12 +307,25 @@ async def _run_orchestrator_on_room(room: rtc.Room, tenant_id: str) -> None:
             fair_housing_enforce=FAIR_HOUSING_ENFORCE,
             fallback_session_factory=fallback_session_factory,
             conversation_context=conversation_context,
+            kill_switch_check=kill_switch_check,
+            kill_switch_poll_seconds=KILL_SWITCH_POLL_SECONDS,
+            max_call_seconds=MAX_CALL_SECONDS or None,
+            duration_warning_lead_seconds=CALL_DURATION_WARNING_SECONDS,
+            idle_prompt_seconds=IDLE_PROMPT_SECONDS or None,
+            idle_end_after_prompt_seconds=IDLE_END_AFTER_PROMPT_SECONDS,
+            injection_escalate_after=INJECTION_ESCALATE_AFTER,
+            system_prompt_text=system_instruction,
         )
         await orchestrator.start()
         logger.info("Orchestrator running for room %r (tenant=%r)", room.name, tenant_id)
 
         try:
-            await call_ended.wait()
+            await _wait_for_call_end(call_ended, orchestrator.call_end_requested)
+            if orchestrator.call_end_requested.is_set() and not call_ended.is_set():
+                # The orchestrator ended the call itself (kill switch,
+                # limits). Deleting the room is what hangs up the SIP leg;
+                # merely leaving it would leave the caller in silence.
+                await _hang_up(room)
         finally:
             try:
                 await orchestrator.aclose()
@@ -256,3 +348,22 @@ async def _run_orchestrator_on_room(room: rtc.Room, tenant_id: str) -> None:
                     if room.isconnected():
                         await room.disconnect()
                     logger.info("Call ended, cleaned up (room=%r tenant=%r)", room.name, tenant_id)
+
+
+async def _wait_for_call_end(call_ended: asyncio.Event, end_requested: asyncio.Event) -> None:
+    waiters = [asyncio.create_task(call_ended.wait()), asyncio.create_task(end_requested.wait())]
+    try:
+        await asyncio.wait(waiters, return_when=asyncio.FIRST_COMPLETED)
+    finally:
+        for waiter in waiters:
+            waiter.cancel()
+
+
+async def _hang_up(room: rtc.Room) -> None:
+    lk_api = api.LiveKitAPI(LIVEKIT_URL, LIVEKIT_API_KEY, LIVEKIT_API_SECRET)
+    try:
+        await lk_api.room.delete_room(api.DeleteRoomRequest(room=room.name))
+    except Exception:
+        logger.exception("Could not delete room %r to end the call", room.name)
+    finally:
+        await lk_api.aclose()

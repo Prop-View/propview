@@ -33,6 +33,7 @@ from opentelemetry.sdk.trace import TracerProvider
 from opentelemetry.sdk.trace.export import BatchSpanProcessor, ConsoleSpanExporter
 from opentelemetry.trace import Span
 
+from log_redaction import redact_payload
 from metrics import (
     CALL_DURATION_SECONDS,
     CALL_FAILURES,
@@ -89,7 +90,12 @@ def log_event(
     payload: dict | None = None,
     level: str = "INFO",
 ) -> None:
-    """Emit one structured JSON log line matching the Sprint Plan's schema."""
+    """Emit one structured JSON log line matching the Sprint Plan's schema.
+
+    PV-PRIV-01: `payload` is redacted (phones hashed, emails/card numbers
+    masked) before it is serialised. Callers should still not put raw
+    transcript text or tool argument values in it -- regex redaction
+    cannot recognise a bare name."""
     record = {
         "timestamp": datetime.now(timezone.utc).isoformat().replace("+00:00", "Z"),
         "level": level,
@@ -97,7 +103,7 @@ def log_event(
         "service": SERVICE_NAME,
         "event": event,
         "metrics": metrics or {},
-        "payload": payload or {},
+        "payload": redact_payload(payload or {}),
     }
     _json_logger.info(json.dumps(record))
 

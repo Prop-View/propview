@@ -14,9 +14,10 @@ from __future__ import annotations
 from typing import Literal
 
 import asyncpg
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, ConfigDict, Field
 
 from db import record_to_dict
+from tools._untrusted_content import MAX_LOCALITY_NOTE_CHARS, ScreenReport, screen_listing, screen_text
 
 # Returns {"results": [...], "result_count": N}, plus "available_inventory"
 # when N is 0. The wrapper (rather than a bare list) exists so an empty
@@ -35,13 +36,17 @@ PropertyStatus = Literal["active", "pending", "sold", "off_market"]
 
 
 class SearchPropertiesArgs(BaseModel):
-    city: str | None = None
+    # PV-AI-05: unknown keys are a 422, not silently ignored, and every
+    # field is bounded.
+    model_config = ConfigDict(extra="forbid")
+
+    city: str | None = Field(None, max_length=100)
     property_type: PropertyType | None = None
     min_beds: int | None = Field(None, ge=0, le=20)
     max_beds: int | None = Field(None, ge=0, le=20)
     min_baths: float | None = Field(None, ge=0, le=20)
-    min_price: float | None = Field(None, ge=0)
-    max_price: float | None = Field(None, ge=0)
+    min_price: float | None = Field(None, ge=0, le=1_000_000_000)
+    max_price: float | None = Field(None, ge=0, le=1_000_000_000)
     status: PropertyStatus = "active"
     limit: int = Field(10, ge=1, le=50)
 
@@ -95,7 +100,7 @@ async def _locality_note(connection: asyncpg.Connection, tenant_id: str, city: s
     )
 
 
-async def search_properties(connection: asyncpg.Connection, args: SearchPropertiesArgs, tenant_id: str = "default") -> dict:
+async def search_properties(connection: asyncpg.Connection, args: SearchPropertiesArgs, *, tenant_id: str) -> dict:
     conditions = ["tenant_id = $1", "status = $2"]
     params: list = [tenant_id, args.status]
 
@@ -128,7 +133,9 @@ async def search_properties(connection: asyncpg.Connection, args: SearchProperti
     """
 
     rows = await connection.fetch(query, *params)
-    results = [record_to_dict(row) for row in rows]
+    # PV-AI-02: amenities/address are typed in by people outside the call.
+    report = ScreenReport(tool="search_properties", tenant_id=tenant_id)
+    results = [screen_listing(record_to_dict(row), report) for row in rows]
     payload: dict = {"results": results, "result_count": len(results)}
     if not results:
         # Give the model something to redirect with instead of apologising.
@@ -137,7 +144,12 @@ async def search_properties(connection: asyncpg.Connection, args: SearchProperti
     # Only when the caller named a city. Without one the results span
     # several, and there is no single place to be colourful about.
     if args.city:
-        note = await _locality_note(connection, tenant_id, args.city)
+        note = screen_text(
+            await _locality_note(connection, tenant_id, args.city),
+            max_chars=MAX_LOCALITY_NOTE_CHARS,
+            report=report,
+            field_name="locality_note",
+        )
         if note:
             payload["locality_note"] = note
-    return payload
+    return report.apply(payload)

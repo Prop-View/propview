@@ -18,10 +18,14 @@ logger = logging.getLogger("worker_entrypoint")
 METRICS_PORT = int(os.environ.get("METRICS_PORT", "9090"))
 DRAIN_TIMEOUT_SECONDS = int(os.environ.get("WORKER_DRAIN_TIMEOUT_SECONDS", "540"))
 HEALTH_URL = f"http://127.0.0.1:{METRICS_PORT}"
+DRAIN_TOKEN = os.environ.get("DRAIN_TOKEN", "")
 
 
 def _post_drain() -> bool:
-    request = Request(f"{HEALTH_URL}/drain", method="POST")
+    # Loopback is authorised on its own (metrics.py, PV-AUTH-07); the
+    # token is sent too when configured so a non-loopback bind still works.
+    headers = {"Authorization": f"Bearer {DRAIN_TOKEN}"} if DRAIN_TOKEN else {}
+    request = Request(f"{HEALTH_URL}/drain", method="POST", headers=headers)
     try:
         with urlopen(request, timeout=5):
             return True

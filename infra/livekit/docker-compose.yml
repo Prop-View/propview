@@ -21,6 +21,9 @@ services:
       - livekit-server
     volumes:
       - ./sip-config.yaml:/etc/sipconfig.yaml:ro
+      # PV-TEL-02: TLS certificate/key for the SIP TLS listener (5061).
+      # Not in git; see sip-config.yaml.example.
+      - ./tls:/etc/livekit-sip/tls:ro
     command: --config /etc/sipconfig.yaml
 
   caddy:

@@ -107,6 +107,9 @@ async def main() -> None:
     await context_store.clear(ROOM_NAME)  # in case a previous failed run left state behind
 
     orchestrator = CallOrchestrator(
+        # These scripts measure audio timing; the ~14s PV-DISC-01 opening
+        # (covered by tests/test_disclosure_logged.py) would only delay them.
+        opening_disclosure=False,
         room=agent_room, gemini_session=fake_gemini, vad_detector=vad, conversation_context=context_store
     )
     await orchestrator.start()

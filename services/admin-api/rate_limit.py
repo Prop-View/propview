@@ -22,6 +22,7 @@ consume the write/API budget.
 
 from __future__ import annotations
 
+import hashlib
 import os
 import time
 
@@ -37,6 +38,53 @@ PROVISION_LIMIT = int(os.environ.get("RATE_LIMIT_PROVISION_REQUESTS_PER_WINDOW",
 DASHBOARD_LIMIT = int(os.environ.get("RATE_LIMIT_DASHBOARD_REQUESTS_PER_WINDOW", "300"))
 DEFAULT_WINDOW_SECONDS = int(os.environ.get("RATE_LIMIT_WINDOW_SECONDS", "60"))
 AUTH_LIMIT = int(os.environ.get("RATE_LIMIT_AUTH_REQUESTS_PER_WINDOW", "30"))
+# PV-AUTH-01: per-account sign-in throttle, independent of the per-IP
+# budget above (a distributed credential-stuffing run rotates IPs; a
+# targeted guess at one account does not need to).
+LOGIN_ACCOUNT_MAX_FAILURES = int(os.environ.get("LOGIN_ACCOUNT_MAX_FAILURES", "10"))
+LOGIN_ACCOUNT_WINDOW_SECONDS = int(os.environ.get("LOGIN_ACCOUNT_WINDOW_SECONDS", "900"))
+
+
+def client_ip(request: Request) -> str:
+    """The client address used for every IP-scoped budget.
+
+    Never parses X-Forwarded-For itself. When the API sits behind a proxy
+    (Cloud Run front end, nginx), forwarded headers are honoured only if
+    TRUSTED_PROXY_IPS is set -- main.py then installs uvicorn's
+    ProxyHeadersMiddleware restricted to those proxy addresses, which
+    rewrites request.client before this runs. Unset (the default), a
+    client-supplied X-Forwarded-For has no effect on rate limiting.
+    Run uvicorn with --forwarded-allow-ips matching TRUSTED_PROXY_IPS (or
+    --no-proxy-headers) so the server and the app agree.
+    """
+    return request.client.host if request.client else "unknown"
+
+
+def _account_key(tenant_id: str, email: str) -> str:
+    digest = hashlib.sha256(f"{tenant_id}:{email.lower()}".encode()).hexdigest()
+    return f"lockout:admin-api:login:{digest}"
+
+
+async def ensure_account_not_locked(tenant_id: str, email: str) -> None:
+    """Same 429 whether or not the account exists (no enumeration)."""
+    count = await get_redis_client().get(_account_key(tenant_id, email))
+    if count is not None and int(count) >= LOGIN_ACCOUNT_MAX_FAILURES:
+        raise HTTPException(
+            status_code=429,
+            detail="Too many failed sign-in attempts for this account; try again later",
+        )
+
+
+async def record_account_failure(tenant_id: str, email: str) -> None:
+    redis_client = get_redis_client()
+    key = _account_key(tenant_id, email)
+    count = await redis_client.incr(key)
+    if count == 1:
+        await redis_client.expire(key, LOGIN_ACCOUNT_WINDOW_SECONDS)
+
+
+async def clear_account_failures(tenant_id: str, email: str) -> None:
+    await get_redis_client().delete(_account_key(tenant_id, email))
 
 
 async def _enforce(
@@ -104,10 +152,9 @@ def request_rate_limited(
     """Build an IP-scoped limiter for routes without a tenant path yet."""
 
     async def dependency(request: Request) -> None:
-        client_host = request.client.host if request.client else "unknown"
         await _enforce(
             get_redis_client(),
-            key=client_host,
+            key=client_ip(request),
             limit=limit,
             window_seconds=window_seconds,
             budget=budget,

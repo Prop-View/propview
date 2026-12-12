@@ -1,23 +1,40 @@
-"""Google Calendar OAuth connect flow with one-time, tenant-bound state."""
+"""Google Calendar OAuth connect flow with one-time, tenant-bound state.
+
+PV-AUTH-05 (2026-12-11):
+* PKCE (RFC 7636, S256) on every flow: a fresh 86-char code_verifier per
+  connect, stored only encrypted (tenant_settings.
+  google_oauth_code_verifier_encrypted) and sent at token exchange, so an
+  intercepted authorization code is useless without it. Google supports
+  PKCE for web-server clients alongside the client secret.
+* Browser binding (opt-in, GOOGLE_OAUTH_BROWSER_BINDING=true): connect also
+  sets an HttpOnly, SameSite=Lax cookie scoped to the callback path whose
+  hash is stored with the state; the callback then refuses a state that
+  arrives without that cookie (login-CSRF / state-replay from another
+  browser). Off by default because the dashboard calls /connect with
+  fetch() and must send it with credentials: 'include' for the cookie to be
+  stored -- enable after that dashboard change.
+"""
 
 from __future__ import annotations
 
+import base64
 import hashlib
 import hmac
 import json
 import os
 import re
+import secrets
 import time
 from urllib.parse import urlencode
 
 import httpx
-from fastapi import APIRouter, Depends, HTTPException, Query
-from fastapi.responses import RedirectResponse
+from fastapi import APIRouter, Cookie, Depends, HTTPException, Query
+from fastapi.responses import JSONResponse, RedirectResponse
 
 from account_auth import hash_token
 from audit import write_audit
 from auth import AuthPrincipal, require_owner
-from crypto import encrypt
+from crypto import decrypt, encrypt
 from db import tenant_connection
 from rate_limit import rate_limited, request_rate_limited
 
@@ -99,6 +116,19 @@ def _read_state(state: str) -> tuple[str, int]:
     return tenant_id, expires_at
 
 
+BINDING_COOKIE = "pv_gcal_oauth_bind"
+CALLBACK_PATH = "/auth/calendar/google/callback"
+
+
+def _browser_binding_enabled() -> bool:
+    return os.environ.get("GOOGLE_OAUTH_BROWSER_BINDING", "false").strip().lower() in {"1", "true", "yes"}
+
+
+def pkce_challenge(verifier: str) -> str:
+    digest = hashlib.sha256(verifier.encode("ascii")).digest()
+    return base64.urlsafe_b64encode(digest).decode("ascii").rstrip("=")
+
+
 @router.get(
     "/admin/tenants/{tenant_id}/calendar/google/connect",
     dependencies=[Depends(require_owner), Depends(rate_limited(budget="calendar-oauth"))],
@@ -110,20 +140,27 @@ async def start_google_calendar_connect(
     client_id, _, redirect_uri = _oauth_config()
     expires_at = int(time.time()) + 600
     state = _make_state(tenant_id, expires_at)
+    code_verifier = secrets.token_urlsafe(64)
+    binding_nonce = secrets.token_urlsafe(32) if _browser_binding_enabled() else None
     async with tenant_connection(tenant_id) as conn:
         await conn.execute(
             """
             INSERT INTO tenant_settings
-                (tenant_id, google_oauth_state_hash, google_oauth_state_expires_at, updated_at)
-            VALUES ($1, $2, to_timestamp($3), now())
+                (tenant_id, google_oauth_state_hash, google_oauth_state_expires_at,
+                 google_oauth_code_verifier_encrypted, google_oauth_binding_hash, updated_at)
+            VALUES ($1, $2, to_timestamp($3), $4, $5, now())
             ON CONFLICT (tenant_id) DO UPDATE SET
                 google_oauth_state_hash = EXCLUDED.google_oauth_state_hash,
                 google_oauth_state_expires_at = EXCLUDED.google_oauth_state_expires_at,
+                google_oauth_code_verifier_encrypted = EXCLUDED.google_oauth_code_verifier_encrypted,
+                google_oauth_binding_hash = EXCLUDED.google_oauth_binding_hash,
                 updated_at = now()
             """,
             tenant_id,
             hash_token(state),
             expires_at,
+            encrypt(code_verifier),
+            hash_token(binding_nonce) if binding_nonce else None,
         )
         await write_audit(
             conn, tenant_id, "calendar.oauth_started", principal.user_id,
@@ -140,9 +177,17 @@ async def start_google_calendar_connect(
             "prompt": "consent",
             "include_granted_scopes": "true",
             "state": state,
+            "code_challenge": pkce_challenge(code_verifier),
+            "code_challenge_method": "S256",
         }
     )
-    return {"authorization_url": authorization_url}
+    response = JSONResponse({"authorization_url": authorization_url})
+    if binding_nonce:
+        response.set_cookie(
+            BINDING_COOKIE, binding_nonce, max_age=600, path=CALLBACK_PATH,
+            httponly=True, secure=True, samesite="lax",
+        )
+    return response
 
 
 @router.get(
@@ -153,6 +198,7 @@ async def google_calendar_callback(
     state: str = Query(min_length=30, max_length=512),
     code: str | None = Query(default=None, max_length=4096),
     error: str | None = Query(default=None, max_length=256),
+    binding_cookie: str | None = Cookie(default=None, alias=BINDING_COOKIE, max_length=128),
 ):
     tenant_id, expires_at = _read_state(state)
     if error:
@@ -161,23 +207,31 @@ async def google_calendar_callback(
         raise HTTPException(status_code=400, detail="Google did not return an authorization code")
 
     async with tenant_connection(tenant_id) as conn:
-        consumed = await conn.fetchval(
+        consumed = await conn.fetchrow(
             """
             UPDATE tenant_settings
             SET google_oauth_state_hash = NULL,
                 google_oauth_state_expires_at = NULL,
+                google_oauth_code_verifier_encrypted = NULL,
+                google_oauth_binding_hash = NULL,
                 updated_at = now()
             WHERE tenant_id = $1 AND google_oauth_state_hash = $2
               AND google_oauth_state_expires_at > now()
               AND google_oauth_state_expires_at <= to_timestamp($3)
-            RETURNING tenant_id
+              AND (google_oauth_binding_hash IS NULL OR google_oauth_binding_hash = $4)
+            -- The sub-select reads the pre-UPDATE snapshot, so it returns the
+            -- verifier this statement is clearing (single use).
+            RETURNING tenant_id, (SELECT s.google_oauth_code_verifier_encrypted FROM tenant_settings AS s
+                       WHERE s.tenant_id = tenant_settings.tenant_id) AS verifier
             """,
             tenant_id,
             hash_token(state),
             expires_at,
+            hash_token(binding_cookie) if binding_cookie else "",
         )
     if consumed is None:
-        raise HTTPException(status_code=400, detail="OAuth state was already used or expired")
+        raise HTTPException(status_code=400, detail="OAuth state was already used, expired, or started in another browser")
+    code_verifier = decrypt(consumed["verifier"]) if consumed["verifier"] else None
 
     client_id, client_secret, redirect_uri = _oauth_config()
     try:
@@ -190,6 +244,7 @@ async def google_calendar_callback(
                     "client_secret": client_secret,
                     "redirect_uri": redirect_uri,
                     "grant_type": "authorization_code",
+                    **({"code_verifier": code_verifier} if code_verifier else {}),
                 },
                 headers={"Accept": "application/json"},
             )

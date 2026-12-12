@@ -34,6 +34,7 @@ import asyncpg
 import pytest
 import pytest_asyncio
 
+import followup_scan
 from followup_scan import _scan_no_shows, _scan_nurture, close_pool
 from sms_dispatch import SmsDispatchError
 
@@ -76,6 +77,7 @@ async def _cleanup() -> None:
     try:
         await conn.execute("SELECT set_config('app.tenant_id', $1, false)", TEST_TENANT)
         await conn.execute("DELETE FROM follow_ups WHERE tenant_id = $1", TEST_TENANT)
+        await conn.execute("DELETE FROM consent_records WHERE tenant_id = $1", TEST_TENANT)
         await conn.execute("DELETE FROM usage_events WHERE tenant_id = $1", TEST_TENANT)
         await conn.execute("DELETE FROM appointments WHERE tenant_id = $1", TEST_TENANT)
         await conn.execute("DELETE FROM interactions WHERE tenant_id = $1", TEST_TENANT)
@@ -100,6 +102,18 @@ def cleanup_around_each_test():
     asyncio.run(_cleanup())
 
 
+@pytest.fixture(autouse=True)
+def daytime_clock(monkeypatch):
+    """PV-CONS-01 added a quiet-hours window (08:00-21:00 local). These
+    tests are about the scan logic, not the clock, so pin it to local noon
+    in the zone the scan defaults to; test_sms_consent_gate.py covers the
+    window itself."""
+    from zoneinfo import ZoneInfo
+
+    noon = datetime.now(ZoneInfo(followup_scan.DEFAULT_TIME_ZONE)).replace(hour=12, minute=0)
+    monkeypatch.setattr(followup_scan, "_now", lambda: noon)
+
+
 @pytest_asyncio.fixture(autouse=True)
 async def reset_pool_between_tests():
     """`tool-router`'s db.py keeps a module-level connection pool, correct
@@ -114,7 +128,7 @@ async def reset_pool_between_tests():
     await close_pool()
 
 
-async def _seed(phone_suffix: str) -> dict:
+async def _seed(phone_suffix: str, marketing_consent: bool | None = True) -> dict:
     """Creates a fresh contact + lead under TEST_TENANT on the *caller's*
     event loop (called directly from inside an async test body, not from
     a fixture) and returns the open connection plus both ids so the test
@@ -132,6 +146,17 @@ async def _seed(phone_suffix: str) -> dict:
         TEST_TENANT,
         contact_id,
     )
+    # PV-CONS-01: nurture now needs a granted marketing-consent row. Seeded
+    # by default so the tests below keep exercising the condition each one
+    # is named for, not the consent gate (covered in test_sms_consent_gate.py).
+    if marketing_consent is not None:
+        await conn.execute(
+            "INSERT INTO consent_records (tenant_id, contact_id, purpose, granted, capture_method) "
+            "VALUES ($1, $2, 'marketing', $3, 'verbal')",
+            TEST_TENANT,
+            contact_id,
+            marketing_consent,
+        )
     return {"conn": conn, "contact_id": contact_id, "lead_id": lead_id}
 
 

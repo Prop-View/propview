@@ -10,14 +10,29 @@ python3 - <<'PY'
 import base64
 import json
 import os
+import pathlib
+import shutil
 import subprocess
 import urllib.request
 
 project_id = ${jsonencode(project_id)}
 worker_image = ${jsonencode(worker_image)}
+host_network = ${jsonencode(worker_host_network)}
 secret_ids = json.loads(base64.b64decode("${base64encode(jsonencode(worker_secret_ids))}"))
 worker_environment = json.loads(base64.b64decode("${base64encode(jsonencode(worker_environment))}"))
 worker_command = json.loads(base64.b64decode("${base64encode(jsonencode(worker_command))}"))
+
+# PV-SEC-01: secrets are written as one file per secret on tmpfs (/run is
+# RAM-backed; nothing reaches the boot disk), readable only by the
+# container's app UID, and bind-mounted read-only. They are NOT passed as
+# `docker run --env`, so `docker inspect` / the container config never holds
+# a secret value. A tiny loader (below) exports them into the worker
+# process environment and execs the real command, so application code is
+# unchanged. This script re-runs on every boot and rewrites the files.
+APP_UID = 10001
+SECRETS_DIR = pathlib.Path("/run/propview/worker-secrets")
+CONTAINER_SECRETS_DIR = "/run/secrets/propview"
+CONTAINER_NAME = "propview-call-worker"
 
 metadata_request = urllib.request.Request(
     "http://metadata.google.internal/computeMetadata/v1/instance/service-accounts/default/token",
@@ -34,8 +49,10 @@ if registry == "docker.pkg.dev" or registry.endswith("-docker.pkg.dev"):
         check=True,
     )
 
-environment = os.environ.copy()
-environment.update(worker_environment)
+old_umask = os.umask(0o077)
+if SECRETS_DIR.exists():
+    shutil.rmtree(SECRETS_DIR)
+SECRETS_DIR.mkdir(parents=True, mode=0o700)
 for env_name, secret_id in secret_ids.items():
     secret_url = (
         "https://secretmanager.googleapis.com/v1/projects/"
@@ -51,20 +68,51 @@ for env_name, secret_id in secret_ids.items():
     )
     with urllib.request.urlopen(secret_request, timeout=20) as response:
         secret_payload = json.load(response)
-    environment[env_name] = base64.b64decode(secret_payload["payload"]["data"]).decode()
+    path = SECRETS_DIR / env_name
+    path.write_bytes(base64.b64decode(secret_payload["payload"]["data"]))
+    os.chown(path, APP_UID, APP_UID)
+    path.chmod(0o400)
+os.chown(SECRETS_DIR, APP_UID, APP_UID)
+SECRETS_DIR.chmod(0o500)
+os.umask(old_umask)
+
+loader = (
+    "import os, pathlib, sys\n"
+    f"d = pathlib.Path({CONTAINER_SECRETS_DIR!r})\n"
+    "for p in d.iterdir():\n"
+    "    os.environ[p.name] = p.read_text()\n"
+    "os.execvp(sys.argv[1], sys.argv[1:])\n"
+)
+
+# A container left from a previous boot would otherwise make `docker run
+# --name` fail (and restart before the secret files exist).
+subprocess.run(["docker", "rm", "--force", CONTAINER_NAME], check=False)
 
 command = [
     "docker",
     "run",
     "--detach",
     "--restart=unless-stopped",
-    "--network=host",
-    "--name=propview-call-worker",
+    f"--name={CONTAINER_NAME}",
+    # Matches WORKER_DRAIN_TIMEOUT_SECONDS (540s default) plus headroom so
+    # `docker stop` lets worker_entrypoint.py drain active calls.
+    "--stop-timeout=570",
+    # Read-only root FS is not enabled yet: livekit-agents/onnxruntime
+    # write paths have not been verified against a real call.
+    "--security-opt=no-new-privileges",
+    "--cap-drop=ALL",
+    f"--volume={SECRETS_DIR}:{CONTAINER_SECRETS_DIR}:ro",
 ]
-for env_name in secret_ids:
-    command.extend(["--env", env_name])
+if host_network:
+    # PV-INFRA-02: host networking retained (worker_host_network). The
+    # metrics/drain server binds 127.0.0.1 by default (METRICS_BIND_HOST) and
+    # infra/gcp/main.tf denies tcp:9090 from every source.
+    command.append("--network=host")
 for env_name in worker_environment:
     command.extend(["--env", env_name])
-command.extend([worker_image, *worker_command])
+command.extend(["--entrypoint", "python", worker_image, "-c", loader, *worker_command])
+
+environment = os.environ.copy()
+environment.update(worker_environment)
 subprocess.run(command, check=True, env=environment)
 PY

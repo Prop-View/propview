@@ -18,6 +18,7 @@ import asyncio
 import json
 import os
 import sys
+import uuid
 from datetime import datetime, timedelta
 from pathlib import Path
 from unittest.mock import MagicMock, patch
@@ -34,6 +35,9 @@ os.environ.setdefault("TWILIO_ACCOUNT_SID", "AC_test")
 os.environ.setdefault("TWILIO_AUTH_TOKEN", "token_test")
 os.environ.setdefault("TWILIO_SMS_FROM_NUMBER", "+15125550000")
 os.environ.setdefault("INTERNAL_SERVICE_TOKEN", "test-internal-token")
+
+import _call_token_helper as call_tokens  # noqa: E402  (installs CALL_TOKEN_PUBLIC_KEY)
+import _verification_helper as verification  # noqa: E402
 
 import asyncpg  # noqa: E402
 import pytest  # noqa: E402
@@ -113,6 +117,17 @@ def property_id(client):
 
 
 @pytest.fixture(autouse=True)
+def verified_call(client):
+    """PV-CALLER-01: cancel/reschedule now require a caller verified on
+    *this* call. Every test gets a fresh call id and goes through the real
+    send-code/confirm flow, so these tests keep exercising the appointment
+    logic behind the gate, not a bypass of it."""
+    client.call_id = f"appt-test-{uuid.uuid4().hex[:8]}"
+    verification.verify(client, TEST_TENANT, CALLER, client.call_id)
+    yield
+
+
+@pytest.fixture(autouse=True)
 def clear_appointments():
     """Each test starts with no bookings. Resolution is "what does this
     caller have upcoming", so a leftover row changes another test's
@@ -149,7 +164,8 @@ def _mock_calendar(busy_ranges=()):
 def call_tool(client, name, args):
     return client.post(
         "/tools/call",
-        json={"name": name, "args": args, "tenant_id": TEST_TENANT, "caller_phone_number": CALLER},
+        json={"name": name, "args": args},
+        headers=call_tokens.headers(TEST_TENANT, CALLER, call_id=client.call_id),
     )
 
 
@@ -198,7 +214,7 @@ def test_cancel_marks_the_row_and_deletes_the_event(client, property_id):
     _book(client, property_id, service, day, 11)
 
     with patch("calendar_client.build", return_value=service):
-        resp = call_tool(client, "cancel_appointment", {})
+        resp = call_tool(client, "cancel_appointment", {"confirmed": True})
 
     assert resp.status_code == 200, resp.text
     result = resp.json()["result"]
@@ -231,7 +247,7 @@ def test_reschedule_moves_the_booking_rather_than_adding_one(client, property_id
         resp = call_tool(
             client,
             "reschedule_appointment",
-            {"slot_start": _naive(day, 15), "slot_end": _naive(day, 15, 30)},
+            {"slot_start": _naive(day, 15), "slot_end": _naive(day, 15, 30), "confirmed": True},
         )
 
     assert resp.status_code == 200, resp.text
@@ -256,7 +272,7 @@ def test_reschedule_patches_the_existing_event(client, property_id):
         call_tool(
             client,
             "reschedule_appointment",
-            {"slot_start": _naive(day, 15), "slot_end": _naive(day, 15, 30)},
+            {"slot_start": _naive(day, 15), "slot_end": _naive(day, 15, 30), "confirmed": True},
         )
 
     service.events().patch.assert_called_once()
@@ -289,7 +305,9 @@ def test_naming_the_appointment_resolves_the_ambiguity(client, property_id):
     second = _book(client, property_id, service, day, 15)
 
     with patch("calendar_client.build", return_value=service):
-        resp = call_tool(client, "cancel_appointment", {"appointment_id": second["appointment_id"]})
+        resp = call_tool(
+            client, "cancel_appointment", {"appointment_id": second["appointment_id"], "confirmed": True}
+        )
 
     assert resp.json()["result"]["cancelled"] is True
     rows = {r["id"]: r["status"] for r in asyncio.run(_appointments())}
@@ -304,15 +322,15 @@ def test_a_caller_cannot_touch_another_leads_appointment(client, property_id):
     service = _mock_calendar()
     mine = _book(client, property_id, service, day, 11)
 
+    # The other caller genuinely owns their own number and verifies it --
+    # verification proves who they are, not that the appointment is theirs.
+    other_call = f"appt-other-{uuid.uuid4().hex[:8]}"
+    verification.verify(client, TEST_TENANT, "+15125550999", other_call)
     with patch("calendar_client.build", return_value=service):
         resp = client.post(
             "/tools/call",
-            json={
-                "name": "cancel_appointment",
-                "args": {"appointment_id": mine["appointment_id"]},
-                "tenant_id": TEST_TENANT,
-                "caller_phone_number": "+15125550999",  # a different caller
-            },
+            json={"name": "cancel_appointment", "args": {"appointment_id": mine["appointment_id"], "confirmed": True}},
+            headers=call_tokens.headers(TEST_TENANT, "+15125550999", call_id=other_call),  # a different caller
         )
 
     assert resp.status_code == 422
@@ -331,7 +349,7 @@ def test_times_come_back_in_the_tenants_own_clock(client, property_id):
         resp = call_tool(
             client,
             "reschedule_appointment",
-            {"slot_start": _naive(day, 15), "slot_end": _naive(day, 15, 30)},
+            {"slot_start": _naive(day, 15), "slot_end": _naive(day, 15, 30), "confirmed": True},
         )
 
     result = resp.json()["result"]
@@ -368,7 +386,7 @@ def test_a_failed_reschedule_leaves_the_original_booking_alone(client, property_
         resp = call_tool(
             client,
             "reschedule_appointment",
-            {"slot_start": _naive(day, 15), "slot_end": _naive(day, 15, 30)},
+            {"slot_start": _naive(day, 15), "slot_end": _naive(day, 15, 30), "confirmed": True},
         )
 
     assert resp.status_code == 422

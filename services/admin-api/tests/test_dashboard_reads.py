@@ -19,6 +19,7 @@ os.environ.setdefault("RATE_LIMIT_DASHBOARD_REQUESTS_PER_WINDOW", "10000")
 
 from db import tenant_connection
 from main import app
+from conftest import purge_test_audit_rows
 
 
 def _tenant_id() -> str:
@@ -138,8 +139,8 @@ async def _seed_foreign_call(tenant_id: str, call_id: str) -> None:
 
 
 async def _cleanup_tenant(tenant_id: str) -> None:
+    await purge_test_audit_rows(tenant_id)
     async with tenant_connection(tenant_id) as conn:
-        await conn.execute("DELETE FROM audit_log WHERE tenant_id = $1", tenant_id)
         await conn.execute("DELETE FROM consent_records WHERE tenant_id = $1", tenant_id)
         await conn.execute("DELETE FROM tenant_data_retention WHERE tenant_id = $1", tenant_id)
         await conn.execute("DELETE FROM tenant_settings WHERE tenant_id = $1", tenant_id)

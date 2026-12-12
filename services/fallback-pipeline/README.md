@@ -33,6 +33,23 @@ Re-implementing the full Tool Router integration against GPT-4o-mini
 would double this pipeline's scope for a path that's explicitly the
 degraded/backup one, not the primary experience.
 
+### Parity with the primary path (PV-AI-10, 2026-12-11)
+
+What the fallback now gets, because it runs in the orchestrator on the
+shared event vocabulary rather than in either engine: the recorded
+opening disclosure (and its consent record), the caller-side guardrails
+(card-number masking, prompt-injection screen, Fair Housing), the
+agent-output guardrail, and **deterministic escalation to a person**
+(spoken request or keypad 0) — previously a fallback caller could not
+reach a person at all, since transfer is a tool. Tested in
+`../orchestrator/tests/test_fallback_parity.py` (4) with a real
+`CascadedFallbackSession`.
+
+Still missing: every Tool Router tool (search, availability, lead
+capture, booking) and voicemail/callback capture. The fallback LLM is
+still prompted with the full system prompt that describes tools it
+cannot call.
+
 ## Health monitor (PROP-502)
 
 `health_monitor.py`'s `HealthMonitor` is a plain state machine, no I/O —

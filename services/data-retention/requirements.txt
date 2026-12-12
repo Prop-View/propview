@@ -1,2 +1,7 @@
 asyncpg>=0.31.0
 python-dotenv>=1.0.0
+# The scan reuses ../tool-router/db.py via sys.path, whose module-level
+# import needs pgvector (missing before 2026-12-11).
+pgvector>=0.5.0
+pytest>=8.0.0
+pytest-asyncio>=1.4.0

@@ -91,7 +91,11 @@ async def main() -> None:
 
     fake_gemini = ContinuouslyTalkingFakeGemini()
     vad = SpeechActivityDetector()
-    orchestrator = CallOrchestrator(room=agent_room, gemini_session=fake_gemini, vad_detector=vad)
+    orchestrator = CallOrchestrator(
+        # These scripts measure audio timing; the ~14s PV-DISC-01 opening
+        # (covered by tests/test_disclosure_logged.py) would only delay them.
+        opening_disclosure=False,
+        room=agent_room, gemini_session=fake_gemini, vad_detector=vad)
     await orchestrator.start()
 
     # The fake Gemini keeps "talking" continuously regardless of

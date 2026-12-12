@@ -54,6 +54,7 @@ from dotenv import load_dotenv
 
 load_dotenv()
 
+from startup_guard import enforce_production_config
 from livekit import agents, api, rtc
 
 from db import terminate_pool
@@ -65,7 +66,8 @@ from call_session import (
     LIVEKIT_URL,
     run_orchestrator_on_room,
 )
-from metrics import start_metrics_server
+from log_redaction import redact_text, safe_attributes
+from metrics import metrics_bind_host, start_metrics_server
 from tenant_registry import resolve_tenant_by_phone
 
 logging.basicConfig(level=logging.INFO)
@@ -103,7 +105,7 @@ def _get_dialed_number(room: rtc.Room) -> str:
         logger.error(
             "Tenant resolution: expected 1 SIP participant, found %d. Room participants: %s",
             len(sip_participants),
-            [(p.identity, str(p.kind)) for p in room.remote_participants.values()],
+            [(redact_text(p.identity), str(p.kind)) for p in room.remote_participants.values()],
         )
         raise TenantResolutionError("Expected exactly one SIP caller in the dispatched room")
 
@@ -111,11 +113,12 @@ def _get_dialed_number(room: rtc.Room) -> str:
     if not dialed_number:
         # Carriers and LiveKit-native numbers have differed on this attribute's
         # name; dump the whole set so the right key is visible immediately
-        # rather than costing another inbound call to discover.
+        # rather than costing another inbound call to discover. PV-PRIV-01:
+        # keys only, values hashed -- they are caller and dialed numbers.
         logger.error(
-            "Tenant resolution: %r absent from SIP participant. All attributes: %s",
+            "Tenant resolution: %r absent from SIP participant. Attributes (values hashed): %s",
             SIP_DIALED_NUMBER_ATTRIBUTE,
-            dict(sip_participants[0].attributes),
+            safe_attributes(dict(sip_participants[0].attributes)),
         )
         raise TenantResolutionError("LiveKit SIP participant has no dialed-number attribute")
     return dialed_number
@@ -207,7 +210,8 @@ async def handle_call(ctx: agents.JobContext) -> None:
 
 
 if __name__ == "__main__":
+    enforce_production_config()  # PV-SEC-01 / PV-CRYPTO-01: fail closed before taking calls
     if METRICS_PORT:
         start_metrics_server(METRICS_PORT)
-        logger.info("Prometheus metrics available at http://localhost:%d/metrics", METRICS_PORT)
+        logger.info("Prometheus metrics available at http://%s:%d/metrics", metrics_bind_host(), METRICS_PORT)
     agents.cli.run_app(server)

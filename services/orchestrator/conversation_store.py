@@ -63,6 +63,37 @@ async def record_compliance_event(
         )
 
 
+async def record_call_consent(
+    database_url: str,
+    tenant_id: str,
+    call_id: str,
+    purposes: tuple[str, ...],
+    evidence: dict,
+    granted: bool = True,
+    capture_method: str = "verbal",
+) -> None:
+    """PV-DISC-01: one consent_records row per purpose
+    (015_data_governance.sql), in one tenant-scoped transaction so the
+    ledger never holds half of a call's consent. contact_id stays NULL:
+    the contact row, if one is ever created, is created later by a tool
+    call and is linked through call_id."""
+    async with tenant_connection(tenant_id, database_url) as conn:
+        for purpose in purposes:
+            await conn.execute(
+                """
+                INSERT INTO consent_records
+                    (tenant_id, call_id, purpose, granted, capture_method, evidence)
+                VALUES ($1, $2, $3, $4, $5, $6::jsonb)
+                """,
+                tenant_id,
+                call_id,
+                purpose,
+                granted,
+                capture_method,
+                json.dumps(evidence),
+            )
+
+
 @dataclass
 class ToolInvocationRecord:
     tool_name: str

@@ -12,8 +12,8 @@ WebSocket — see "TLS (PROP-108)" below.
   - `7880/tcp` — LiveKit signaling (WebRTC) — stays open for the plain `ws://` fallback described below, even once Caddy is deployed
   - `7881/tcp` — LiveKit TCP fallback
   - `50000-60000/udp` — LiveKit RTC media
-  - `5060/udp` — SIP signaling (restrict to Twilio's SIP signaling IP ranges if possible)
-  - `10000-20000/udp` — SIP RTP media
+  - `5061/tcp` — SIP signaling over TLS, **only** from the provider's signaling CIDRs (PV-TEL-02; plaintext `5060` is no longer opened)
+  - `10000-20000/udp` — SIP (S)RTP media, **only** from the provider's media CIDRs (Twilio: `168.86.128.0/18`)
   - `80/tcp`, `443/tcp` — Caddy: ACME HTTP-01 challenge + `wss://` (PROP-108)
 - A domain name with a DNS A record pointing at the VM's static IP (for PROP-108's TLS cert — optional; skip it and `wss://` just isn't available, everything else still works over `ws://`).
 - Docker + Docker Compose installed on the VM.
@@ -64,11 +64,65 @@ this environment (no Docker daemon available here, and no real domain to
 request a Let's Encrypt cert for anyway) — that needs the actual
 deployed VM, same gap as the rest of PROP-101/102.
 
+## SIP trunk security (PV-TEL-01 / PV-TEL-02, 2026-12-11)
+
+`inbound-trunk.json` now:
+
+- restricts `allowed_addresses` to Twilio's eight published Elastic SIP
+  Trunking signaling gateways (`/30` each: Virginia, Oregon, Ireland,
+  Frankfurt, Tokyo, Singapore, Sydney, São Paulo, from
+  https://www.twilio.com/docs/sip-trunking/ip-addresses, read 2026-12-11).
+  **Verify that list against Twilio before each production change**;
+- sets `media_encryption: SIP_MEDIA_ENCRYPT_REQUIRE` (SRTP). This is the
+  older top-level field, used because the pinned `livekit/sip:v1.8.0` /
+  `livekit-server:v1.8.4` predate the newer `media.encryption` object;
+  switch to `media.encryption` when upgrading;
+- carries **no digest credentials**. Twilio Elastic SIP Trunking does not
+  answer digest challenges on origination (Twilio's troubleshooting guide
+  treats a 401/407 from your side as a misconfiguration), so digest auth on
+  this trunk would fail every call. The Twilio leg is protected by IP
+  allowlist + DID match + TLS/SRTP instead. For a provider that *does*
+  support it, `setup_sip_routing.sh` merges `SIP_AUTH_USERNAME` /
+  `SIP_AUTH_PASSWORD` from the environment (Secret Manager
+  `sip-trunk-auth-password`) into a 0600 temp copy deleted on exit — never
+  into git, never onto argv.
+
+`setup_sip_routing.sh` refuses to create a trunk whose `allowed_addresses`
+is empty or world-open unless digest credentials are supplied.
+
+**LiveKit Cloud caveat (the trunk in use today is on LiveKit Cloud):**
+LiveKit's API reference says `allowed_addresses` must be enabled for a
+Cloud project by LiveKit support and **is not enforced until then**. Ask
+support to enable it, then confirm with a test INVITE from a
+non-allowlisted IP. The existing Cloud trunk was created before this change;
+update it (console or `UpdateSIPInboundTrunk`) — re-running this script
+creates a second trunk instead.
+
+Self-hosted TLS: `sip-config.yaml.example` now has a `tls:` listener on
+5061 (field names from `livekit/sip`'s `config.TLSConfig`), with the
+certificate and key mounted read-only from `./tls/` (gitignored).
+
+`local-inbound-trunk.json` (softphone testing) now allows RFC1918 sources
+only, so it still works from the LAN but never from the internet; it keeps
+media encryption off because common softphones lack SRTP.
+
+Change order for the live trunk (calls fail while the two sides
+disagree): switch the LiveKit trunk to required encryption + allowlist, then
+immediately run `provision_sip_trunk.py --harden-trunk <TRUNK_SID>` with a
+`;transport=tls` origination URI.
+
+**Verified 2026-12-11**: `infra/livekit/tests/test_trunk_config.py`
+(24 tests, no network) passes — trunk allowlist/encryption, no committed
+credentials, `setup_sip_routing.sh` run against a fake `lk` (refuses an
+open trunk, merges env credentials only into a deleted temp file),
+origination-URI TLS validation, firewall/Terraform rules, and
+`provision_vm.sh` failing closed. **Not verified**: a real INVITE from a
+non-allowlisted IP being rejected, a TLS 5061 handshake, or SDP showing
+`RTP/SAVP` — those need the deployed trunk.
+
 Then wire the Twilio DID from PROP-101 to LiveKit rooms:
 
 ```bash
-cp inbound-trunk.json inbound-trunk.local.json   # or edit in place
-# replace REPLACE_WITH_TWILIO_DID with the number PROP-101 purchased
 
 export LIVEKIT_URL=ws://<vm-public-ip>:7880
 export LIVEKIT_API_KEY=<same as livekit.yaml>
@@ -79,7 +133,7 @@ export LIVEKIT_API_SECRET=<same as livekit.yaml>
 Finally, go back to PROP-101's `.env` and set:
 
 ```
-LIVEKIT_SIP_ORIGINATION_URI=sip:<vm-public-ip>:5060
+LIVEKIT_SIP_ORIGINATION_URI="sip:<sip-hostname>:5061;transport=tls"
 ```
 
 and re-run `provision_sip_trunk.py` (or update the trunk's Origination URL in
@@ -127,6 +181,9 @@ creating production SIP resources.
 - [ ] Twilio trunk's Origination URL points at this VM's SIP address.
 - [ ] Test call to the Twilio DID creates a `call-*` room in LiveKit
       (verify via `lk room list`).
+- [ ] PV-TEL-01: `allowed_addresses` enforced on the live trunk (LiveKit
+      Cloud support enablement) and an INVITE from a non-Twilio IP rejected.
+- [ ] PV-TEL-02: live call negotiates TLS on 5061 and SRTP (`RTP/SAVP`).
 - [ ] PROP-108 (TLS on WebSockets/WebRTC): Caddy config built
       (`./Caddyfile`, wired into `docker-compose.yml`, firewall rule added
       in `../gcp/provision_vm.sh`) — not yet exercised against a real

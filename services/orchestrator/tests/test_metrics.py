@@ -106,3 +106,60 @@ def test_worker_health_readiness_and_drain_endpoints(monkeypatch):
     with urllib.request.urlopen("http://localhost:9099/drained", timeout=5) as response:
         assert b'"drained": true' in response.read()
     assert not call_lifecycle.register_active_call()
+
+
+# ---------------------------------------------------------------------
+# PV-AUTH-07: loopback bind + /drain lockdown
+# ---------------------------------------------------------------------
+
+
+def test_metrics_server_binds_loopback_by_default(monkeypatch):
+    monkeypatch.delenv("METRICS_BIND_HOST", raising=False)
+    start_metrics_server(port=9099)
+    assert metrics._metrics_server.server_address[0] == "127.0.0.1"
+    assert metrics.metrics_bind_host() == "127.0.0.1"
+    monkeypatch.setenv("METRICS_BIND_HOST", "0.0.0.0")
+    assert metrics.metrics_bind_host() == "0.0.0.0"
+
+
+@pytest.mark.parametrize(
+    "client,header,token,allowed",
+    [
+        ("127.0.0.1", None, "", True),
+        ("::1", None, "", True),
+        ("::ffff:127.0.0.1", None, "", True),
+        ("10.0.0.5", None, "", False),  # no token configured: loopback only (fail closed)
+        ("10.0.0.5", "Bearer s3cret-drain", "", False),
+        ("10.0.0.5", None, "s3cret-drain", False),
+        ("10.0.0.5", "Bearer wrong", "s3cret-drain", False),
+        ("10.0.0.5", "Basic s3cret-drain", "s3cret-drain", False),
+        ("10.0.0.5", "Bearer s3cret-drain", "s3cret-drain", True),
+        ("not-an-ip", None, "", False),
+    ],
+)
+def test_drain_authorization_matrix(monkeypatch, client, header, token, allowed):
+    monkeypatch.setenv("DRAIN_TOKEN", token)
+    assert metrics.drain_authorized(client, header) is allowed
+
+
+def test_drain_requires_loopback_over_real_http(monkeypatch):
+    """A real POST from a client the server sees as non-loopback is
+    refused and does NOT start draining; the same request with the
+    token is accepted."""
+    monkeypatch.setattr(call_lifecycle, "_active_calls", 0)
+    monkeypatch.setattr(call_lifecycle, "_draining", False)
+    monkeypatch.setattr(metrics, "_is_loopback", lambda address: False)
+    monkeypatch.setenv("DRAIN_TOKEN", "s3cret-drain")
+    start_metrics_server(port=9099)
+
+    with pytest.raises(urllib.error.HTTPError) as refused:
+        urllib.request.urlopen(urllib.request.Request("http://127.0.0.1:9099/drain", method="POST"), timeout=5)
+    assert refused.value.code == 403
+    assert call_lifecycle.is_draining() is False
+
+    authorized = urllib.request.Request(
+        "http://127.0.0.1:9099/drain", method="POST", headers={"Authorization": "Bearer s3cret-drain"}
+    )
+    with urllib.request.urlopen(authorized, timeout=5) as response:
+        assert response.status == 202
+    assert call_lifecycle.is_draining() is True

@@ -191,6 +191,21 @@ if [ -z "$INTERNAL_SERVICE_TOKEN_VALUE" ]; then
     INTERNAL_SERVICE_TOKEN_VALUE="$("$VENV_PYTHON" -c 'import secrets; print(secrets.token_urlsafe(32))')"
 fi
 
+# PV-AUTH-04: one Ed25519 keypair -- private half to orchestrator only,
+# public half to tool-router only. Reuse an existing pair if both halves
+# are already present, so re-running this never breaks a working setup.
+CALL_TOKEN_PRIVATE_KEY_VALUE=""
+CALL_TOKEN_PUBLIC_KEY_VALUE=""
+if [ -f services/orchestrator/.env ] && [ -f services/tool-router/.env ]; then
+    CALL_TOKEN_PRIVATE_KEY_VALUE="$(grep -E '^CALL_TOKEN_PRIVATE_KEY=' services/orchestrator/.env | head -1 | cut -d= -f2-)"
+    CALL_TOKEN_PUBLIC_KEY_VALUE="$(grep -E '^CALL_TOKEN_PUBLIC_KEY=' services/tool-router/.env | head -1 | cut -d= -f2-)"
+fi
+if [ -z "$CALL_TOKEN_PRIVATE_KEY_VALUE" ] || [ -z "$CALL_TOKEN_PUBLIC_KEY_VALUE" ]; then
+    CALL_TOKEN_PAIR="$("$VENV_PYTHON" scripts/generate_call_token_keypair.py)"
+    CALL_TOKEN_PRIVATE_KEY_VALUE="$(printf '%s\n' "$CALL_TOKEN_PAIR" | grep '^CALL_TOKEN_PRIVATE_KEY=' | cut -d= -f2-)"
+    CALL_TOKEN_PUBLIC_KEY_VALUE="$(printf '%s\n' "$CALL_TOKEN_PAIR" | grep '^CALL_TOKEN_PUBLIC_KEY=' | cut -d= -f2-)"
+fi
+
 # PLATFORM_OPERATOR_TOKEN is admin-api-only (gates tenant provisioning) --
 # not shared with any other service, so no cross-file lookup needed.
 PLATFORM_OPERATOR_TOKEN_VALUE="$("$VENV_PYTHON" -c 'import secrets; print(secrets.token_urlsafe(32))')"
@@ -214,11 +229,11 @@ setup_env_file() {
     # authenticate at runtime with no clear reason why. One Python
     # implementation works identically on every platform this script
     # supports, and Python is already a hard requirement at this point.
-    "$VENV_PYTHON" - "$env_file" "$GEMINI_KEY" "$ENCRYPTION_KEY_VALUE" "$INTERNAL_SERVICE_TOKEN_VALUE" "$PLATFORM_OPERATOR_TOKEN_VALUE" <<'PYEOF'
+    "$VENV_PYTHON" - "$env_file" "$GEMINI_KEY" "$ENCRYPTION_KEY_VALUE" "$INTERNAL_SERVICE_TOKEN_VALUE" "$PLATFORM_OPERATOR_TOKEN_VALUE" "$CALL_TOKEN_PRIVATE_KEY_VALUE" "$CALL_TOKEN_PUBLIC_KEY_VALUE" <<'PYEOF'
 import re
 import sys
 
-env_file, gemini_key, encryption_key, internal_token, platform_token = sys.argv[1:6]
+env_file, gemini_key, encryption_key, internal_token, platform_token, call_private, call_public = sys.argv[1:8]
 
 substitutions = {}
 if gemini_key:
@@ -226,6 +241,10 @@ if gemini_key:
 substitutions["ENCRYPTION_KEY"] = encryption_key
 substitutions["INTERNAL_SERVICE_TOKEN"] = internal_token
 substitutions["PLATFORM_OPERATOR_TOKEN"] = platform_token
+# Each .env.example only declares the half it should hold, so the private
+# key can only land in orchestrator/.env and the public key in tool-router/.env.
+substitutions["CALL_TOKEN_PRIVATE_KEY"] = call_private
+substitutions["CALL_TOKEN_PUBLIC_KEY"] = call_public
 
 with open(env_file, "r", encoding="utf-8") as f:
     lines = f.readlines()
@@ -265,6 +284,7 @@ else
 fi
 echo "[x] ENCRYPTION_KEY -- generated once, shared correctly between admin-api and tool-router"
 echo "[x] INTERNAL_SERVICE_TOKEN -- generated once, shared correctly between orchestrator and tool-router"
+echo "[x] CALL_TOKEN keypair -- private half in orchestrator/.env only, public half in tool-router/.env only"
 echo "[x] PLATFORM_OPERATOR_TOKEN -- generated for admin-api (gates tenant provisioning, see docs/AGENCY_ONBOARDING.md)"
 echo "[ ] TWILIO_*, DEEPGRAM_API_KEY, OPENAI_API_KEY, CARTESIA_API_KEY, Google Calendar credentials"
 echo "    -- real third-party accounts this script can't create for you. Every feature that"

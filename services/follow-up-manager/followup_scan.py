@@ -41,6 +41,7 @@ import asyncio
 import logging
 import os
 import sys
+from datetime import datetime, timezone
 from pathlib import Path
 
 from dotenv import load_dotenv
@@ -57,6 +58,7 @@ load_dotenv()
 
 from db import close_pool, tenant_connection  # noqa: E402
 from sms_dispatch import SmsDispatchError, build_no_show_followup, build_nurture_followup, send_sms  # noqa: E402
+from sms_policy import marketing_sms_allowed, transactional_sms_allowed, within_sending_hours  # noqa: E402
 from tenant_registry import list_active_tenant_ids  # noqa: E402
 from tenant_settings import get_tenant_call_settings  # noqa: E402
 from usage_metering import record_usage_event  # noqa: E402
@@ -68,10 +70,19 @@ NO_SHOW_DELAY_HOURS = float(os.environ.get("NO_SHOW_FOLLOWUP_DELAY_HOURS", "1"))
 NURTURE_DELAY_DAYS = float(os.environ.get("NURTURE_FOLLOWUP_DELAY_DAYS", "2"))
 DEFAULT_AGENCY_NAME = os.environ.get("AGENCY_NAME", "our brokerage")
 DATABASE_URL = os.environ.get("DATABASE_URL")
+DEFAULT_TIME_ZONE = os.environ.get("BUSINESS_TIME_ZONE", "UTC")
+
+
+def _now() -> datetime:
+    """Separate so tests can pin the clock for the quiet-hours check."""
+    return datetime.now(timezone.utc)
 
 
 async def _scan_no_shows(
-    tenant_id: str, agency_name: str, sms_sender_number: str | None = None
+    tenant_id: str,
+    agency_name: str,
+    sms_sender_number: str | None = None,
+    time_zone: str = DEFAULT_TIME_ZONE,
 ) -> int:
     """Flips overdue `scheduled` appointments to `no_show` and sends one
     re-contact SMS per appointment.
@@ -84,12 +95,18 @@ async def _scan_no_shows(
     already flipped the row to `no_show`, permanently excluding it from
     ever being retried. The actual "already handled" signal is the
     `follow_ups` ledger (`NOT EXISTS` below), not `appointments.status`.
+
+    PV-CONS-01 (../scheduling/sms_policy.py): treated as transactional --
+    skipped if the contact has opted out (latest marketing consent row is
+    granted=false) -- and deferred outside 08:00-21:00 in `time_zone`
+    (the tenant's, standing in for the recipient's). Neither writes the
+    ledger, so a deferred text goes out on the next in-hours run.
     """
     sent = 0
     async with tenant_connection(tenant_id) as conn:
         rows = await conn.fetch(
             """
-            SELECT a.id AS appointment_id, a.lead_id, c.phone_number
+            SELECT a.id AS appointment_id, a.lead_id, c.id AS contact_id, c.phone_number
             FROM appointments a
             JOIN leads l ON l.id = a.lead_id
             JOIN contacts c ON c.id = l.contact_id
@@ -104,11 +121,18 @@ async def _scan_no_shows(
             tenant_id,
             NO_SHOW_DELAY_HOURS,
         )
+        in_hours = within_sending_hours(_now(), time_zone)
         for row in rows:
             await conn.execute(
                 "UPDATE appointments SET status = 'no_show' WHERE id = $1 AND status != 'no_show'",
                 row["appointment_id"],
             )
+            if not in_hours:
+                logger.info("No-show SMS deferred (quiet hours) for appointment %s", row["appointment_id"])
+                continue
+            if not await transactional_sms_allowed(conn, tenant_id, row["contact_id"]):
+                logger.info("No-show SMS suppressed (contact opted out) for appointment %s", row["appointment_id"])
+                continue
             try:
                 sms_kwargs = {"from_number": sms_sender_number} if sms_sender_number else {}
                 await send_sms(row["phone_number"], build_no_show_followup(agency_name), **sms_kwargs)
@@ -132,7 +156,10 @@ async def _scan_no_shows(
 
 
 async def _scan_nurture(
-    tenant_id: str, agency_name: str, sms_sender_number: str | None = None
+    tenant_id: str,
+    agency_name: str,
+    sms_sender_number: str | None = None,
+    time_zone: str = DEFAULT_TIME_ZONE,
 ) -> int:
     """Finds leads with at least one completed call, no appointment ever
     booked (any status -- a lead that booked and then no-showed belongs
@@ -140,12 +167,19 @@ async def _scan_nurture(
     `interactions` row is stale enough. `MAX(...) < threshold` on a lead
     with zero interactions is NULL (never true), so a lead with no
     recorded call is correctly excluded rather than nurtured on no
-    evidence a call ever happened."""
+    evidence a call ever happened.
+
+    PV-CONS-01 (../scheduling/sms_policy.py), **behaviour change
+    2026-12-11, needs legal review**: nurture is marketing, so it is sent
+    only when the contact's latest marketing consent row is granted=true.
+    No row means no text -- and nothing captures that consent yet, so this
+    pass currently sends nothing. Deferred outside 08:00-21:00 in
+    `time_zone`, like the no-show pass."""
     sent = 0
     async with tenant_connection(tenant_id) as conn:
         rows = await conn.fetch(
             """
-            SELECT l.id AS lead_id, c.phone_number
+            SELECT l.id AS lead_id, c.id AS contact_id, c.phone_number
             FROM leads l
             JOIN contacts c ON c.id = l.contact_id
             WHERE l.tenant_id = $1
@@ -160,7 +194,14 @@ async def _scan_nurture(
             tenant_id,
             NURTURE_DELAY_DAYS,
         )
+        in_hours = within_sending_hours(_now(), time_zone)
         for row in rows:
+            if not await marketing_sms_allowed(conn, tenant_id, row["contact_id"]):
+                logger.info("Nurture SMS not sent (no marketing consent) for lead %s", row["lead_id"])
+                continue
+            if not in_hours:
+                logger.info("Nurture SMS deferred (quiet hours) for lead %s", row["lead_id"])
+                continue
             try:
                 sms_kwargs = {"from_number": sms_sender_number} if sms_sender_number else {}
                 await send_sms(row["phone_number"], build_nurture_followup(agency_name), **sms_kwargs)
@@ -191,10 +232,10 @@ async def run_scan() -> dict[str, dict[str, int]]:
     for tenant_id in tenant_ids:
         settings = await get_tenant_call_settings(tenant_id, DATABASE_URL, DEFAULT_AGENCY_NAME)
         no_show_count = await _scan_no_shows(
-            tenant_id, settings.agency_name, settings.sms_sender_number
+            tenant_id, settings.agency_name, settings.sms_sender_number, settings.time_zone
         )
         nurture_count = await _scan_nurture(
-            tenant_id, settings.agency_name, settings.sms_sender_number
+            tenant_id, settings.agency_name, settings.sms_sender_number, settings.time_zone
         )
         results[tenant_id] = {"no_show": no_show_count, "nurture": nurture_count}
         logger.info(

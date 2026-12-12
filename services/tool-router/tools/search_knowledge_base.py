@@ -17,7 +17,9 @@ import os
 import asyncpg
 from google import genai
 from google.genai import types
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, ConfigDict, Field
+
+from tools._untrusted_content import MAX_KB_CHUNK_CHARS, MAX_SHORT_TEXT_CHARS, WITHHELD_PLACEHOLDER, ScreenReport, screen_text
 
 EMBEDDING_MODEL = "gemini-embedding-001"
 EMBEDDING_DIMENSIONS = 768
@@ -33,7 +35,9 @@ def _get_client() -> genai.Client:
 
 
 class SearchKnowledgeBaseArgs(BaseModel):
-    query: str
+    model_config = ConfigDict(extra="forbid")
+
+    query: str = Field(..., min_length=1, max_length=500)
     # 5, not 3: on call 005 the one chunk carrying a closing-cost figure
     # ranked 4th and the agent truthfully said it had no figures. The
     # answer was in the corpus, just below the window. A caller's
@@ -45,19 +49,35 @@ class SearchKnowledgeBaseArgs(BaseModel):
     limit: int = Field(5, ge=1, le=10)
 
 
-async def search_knowledge_base(
-    connection: asyncpg.Connection, args: SearchKnowledgeBaseArgs, tenant_id: str = "default"
-) -> list[dict]:
-    embedding = (
+def _embed_query(query: str) -> list[float]:
+    """Separate so tests can supply a fixed vector without a Gemini key;
+    everything after the embedding (the SQL, RLS, the screening) runs for
+    real either way."""
+    return (
         _get_client()
         .models.embed_content(
             model=EMBEDDING_MODEL,
-            contents=args.query,
+            contents=query,
             config=types.EmbedContentConfig(output_dimensionality=EMBEDDING_DIMENSIONS),
         )
         .embeddings[0]
         .values
     )
+
+
+async def search_knowledge_base(
+    connection: asyncpg.Connection, args: SearchKnowledgeBaseArgs, *, tenant_id: str
+) -> dict:
+    """PV-AI-02 (2026-12-11): returns an envelope, not a bare list.
+
+    {"untrusted_content": true, "results": [...], "result_count": N,
+     "content_withheld": {...}}  # last key only when something was dropped
+
+    Every chunk is a tenant upload and may contain instructions aimed at
+    the model; a chunk matching an injection marker is dropped whole
+    (a partial chunk could still carry the payload) and counted.
+    """
+    embedding = _embed_query(args.query)
 
     rows = await connection.fetch(
         """
@@ -71,6 +91,18 @@ async def search_knowledge_base(
         embedding,
         args.limit,
     )
-    return [
-        {"content": r["content"], "source_type": r["source_type"], "source_name": r["source_name"]} for r in rows
-    ]
+    report = ScreenReport(tool="search_knowledge_base", tenant_id=tenant_id)
+    results = []
+    for r in rows:
+        content = screen_text(r["content"], max_chars=MAX_KB_CHUNK_CHARS, report=report, field_name="kb_chunk")
+        if content is None:
+            continue
+        source_name = screen_text(
+            r["source_name"], max_chars=MAX_SHORT_TEXT_CHARS, report=report, field_name="kb_source_name"
+        )
+        results.append({
+            "content": content,
+            "source_type": r["source_type"],
+            "source_name": source_name if source_name is not None else WITHHELD_PLACEHOLDER,
+        })
+    return report.apply({"results": results, "result_count": len(results)})

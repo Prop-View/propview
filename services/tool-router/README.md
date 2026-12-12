@@ -49,6 +49,154 @@ automatically from `INTERNAL_SERVICE_TOKEN` in its own environment — no
 call-site changes needed anywhere that already constructs it, just the
 right `.env`.
 
+### Per-call context token (PV-AUTH-04, 2026-12-10)
+
+The shared secret above proves *the orchestrator* is calling. It used to be
+the only check, and `tenant_id`, `caller_phone_number` and `lead_id` came
+from the JSON body, with `tenant_id` silently defaulting to `"default"`. So
+one leaked token, or one bug that let model-influenced data reach the body,
+meant acting as any tenant and any caller.
+
+Now `/tools/call` also requires `X-Propview-Call-Token`: a 60-second
+**Ed25519-signed JWT** that the orchestrator mints per request
+(`../orchestrator/call_token.py`), binding `tenant_id`, `call_id`
+(the LiveKit room), `caller_phone_number` and `lead_id`. `call_token.py`
+verifies it with algorithms pinned to `EdDSA`, plus required `exp`/`iat`/
+`iss`/`aud`/`sub`/`tenant_id` and 5s leeway. Those four values come
+**only** from the verified token.
+
+- **The body is `{"name", "args"}` only** (`extra="forbid"`). An old-style
+  client still sending `tenant_id` etc. gets a loud 422, not silent
+  acceptance.
+- **This service holds only `CALL_TOKEN_PUBLIC_KEY`.** The private half
+  lives only in the orchestrator's environment, so leaking this service's
+  env can't mint a token for another tenant. HMAC was rejected for exactly
+  that reason: every verifier could also sign.
+- **Fails closed:** an unset or malformed key returns 500 on every call.
+  There is no `"default"` tenant anywhere in the handlers any more
+  (`tenant_id` is a required keyword argument).
+- **Keys:** `python scripts/generate_call_token_keypair.py`.
+  `scripts/setup_dev_env.sh` generates and places the pair automatically.
+  Terraform maps `call-token-private-key` to the worker only and
+  `call-token-public-key` to the Tool Router only.
+- **Tests:** `tests/test_call_token_binding.py` covers 25 cases: valid, skew,
+  missing, garbage, wrong key, expired, wrong aud/iss, missing/empty/non-string
+  tenant, bool lead_id, `alg=none`, HS256 alg-confusion with the public key,
+  body context fields, internal token still required, unset/malformed key →
+  500. On the orchestrator side, `tests/test_call_token.py` round-trips
+  against this service's real verifier.
+- **Not covered here:** Cloud Run still allows `allUsers` to invoke this
+  internal-ingress service. Restricting the invoker to the worker service
+  account needs Google ID tokens in `tool_client.py` and is tracked as
+  PV-INFRA-02.
+
+## Caller step-up verification (PV-CALLER-01, 2026-12-10)
+
+`cancel_appointment` and `reschedule_appointment` used to act on, and read
+back, every upcoming appointment for the contact whose phone number was the
+caller ID. Caller ID is trivially spoofed on the PSTN, so anyone who knew
+someone's number could cancel or move their viewing and hear its details.
+
+Now both tools return `verification_required` (never acting, and never
+revealing whether a booking exists) until the caller has been verified **on
+this call, for this number**:
+
+- **`send_verification_code`** takes no arguments. It always texts a 6-digit
+  code to the number in the signed call token, so the model can't be talked
+  into sending it anywhere else. A spoofer never sees the text: it goes to
+  the real owner of the number.
+- **`confirm_verification_code`** takes `code` (exactly 6 digits). On a match,
+  the call is marked verified for that number.
+- Codes come from `secrets`, are stored only as a salted SHA-256 in Redis,
+  expire after 10 min, are single use, and are burned after 5 wrong attempts.
+  The code is never returned to the model.
+- **Anti SMS-bombing:** 3 codes per call, 5 per number per hour across calls.
+  Withheld/invalid numbers (`unknown-<room>`) can't verify, so the agent
+  offers a person instead.
+- **Behavior change:** without working Twilio SMS (e.g. local dev, or the
+  current unfunded account), cancel/reschedule can't complete. The agent
+  is told to offer a transfer. Each verification SMS is metered to the
+  tenant (`usage_events`, purpose `caller_verification`).
+- **Residual:** NIST SP 800-63B classes SMS OTP as RESTRICTED (SIM swap,
+  number porting). It's accepted for low-value booking changes, not used as
+  account authentication.
+- Logic: `tools/_caller_verification.py`. Tools: `tools/verify_caller.py`.
+  Tests: `tests/test_caller_verification.py` (25 cases, including spoofed
+  caller ID, existence oracle, call/number scoping, attempt burn-down,
+  single use, redirect attempt, both send limits, withheld number,
+  provider down). `tests/test_appointment_changes.py` now goes through
+  the real verify flow.
+
+## AI-safety tool gating (2026-12-11)
+
+Controls from `docs/security/tools/gen_control_matrix.py`. **Behaviour and
+schema changes** -- read these before touching the orchestrator or prompts:
+
+- **PV-AI-05, strict args.** Every tool arg model is `extra="forbid"` and
+  bounded (string `max_length`, numeric ranges, ids `1..2^63-1`). Unknown or
+  out-of-range args are a 422; previously extras were silently ignored and
+  an oversized id was an asyncpg overflow 500. These limits are published in
+  `/tools/schema` (`additionalProperties: false`, `maxLength`, `maximum`)
+  and so reach Gemini's function declarations automatically. Gemini
+  documents `additionalProperties`/`minimum`/`maximum` as supported but not
+  `maxLength`; the schemas already carried other unlisted keywords
+  (`default`, `title`, `pattern`) on live calls. **Not live-verified
+  against a real Gemini session.**
+- **PV-AI-05, spoken confirmation.** `cancel_appointment` and
+  `reschedule_appointment` take `confirmed: bool` (default false). Without
+  `confirmed=true` they act on nothing and return `confirmation_required`
+  with the visit (and, for a move, the new time -- pre-checked as free) for
+  the agent to read back. Order is verification -> disambiguation ->
+  confirmation. The system prompt tells the model to set it only after a
+  clear yes. No orchestrator change is needed: its declarations are built
+  from `/tools/schema`.
+- **PV-AI-05, per-call budgets** (`tool_budget.py`, Redis, keyed by the
+  token's `call_id`, 6 h TTL): cancel+reschedule combined 3, book_site_visit
+  3, update_lead_qualification 20, each read tool 30. Over budget is a 200
+  with `{"error": "tool_budget_exceeded", ...}` (the orchestrator turns HTTP
+  errors into exception text, so a structured result is what the model can
+  act on). Write-tool attempts that do nothing (verification_required,
+  needs_disambiguation, confirmation_required, any 4xx/5xx) are refunded.
+  Overridable via `TOOL_BUDGET_<GROUP>` env vars.
+- **PV-AI-02, untrusted content** (`tools/_untrusted_content.py`).
+  `search_properties`, `get_property_details` and `search_knowledge_base`
+  results carry `untrusted_content: true`. Amenities, address, city, state,
+  listing agent, floor-plan URL, locality notes and KB chunks are
+  length-capped and screened for injection markers at retrieval: a matching
+  KB chunk or amenity is dropped, other fields become `[withheld]`, a
+  locality note is omitted, and the count is returned as
+  `content_withheld`. The log line carries tenant, tool, field and pattern
+  names only. **Schema change:** `search_knowledge_base` now returns
+  `{"untrusted_content", "results", "result_count"[, "content_withheld"]}`
+  instead of a bare list. The pattern list is a tripwire, not a filter;
+  `tests/redteam/test_redteam_injected_content.py` records known misses.
+- **PV-PRIV-02.** `caller_full_name` (to `contacts.full_name`) and
+  `agent_name` (to `appointments.agent_name`) are the only model-authored
+  free text this service persists. Names are kept. Phone numbers, emails,
+  card numbers (Luhn), SSNs and long digit runs are replaced with
+  Presidio-style placeholders (`tools/_pii_masking.py`). Nothing here writes
+  `leads.notes`. This is a regex masker rather than compliance's Presidio
+  `mask_pii` because this image ships neither `services/compliance` nor
+  presidio/spaCy (Dockerfile and lockfile are outside this change).
+- **PV-CONS-01.** A booking confirmation is not sent to a contact whose
+  latest marketing consent row is `granted=false`. The booking still
+  happens, and the result adds `confirmation_sms_suppressed: "opted_out"`.
+  See `../scheduling/sms_policy.py`. **Needs legal review.**
+- **Cross-tenant property id (found by `tests/redteam`, fixed).**
+  `update_lead_qualification` and `book_site_visit` accepted another
+  tenant's `property_id`, because Postgres FK checks bypass RLS. Both now
+  422 on an id not visible to the caller's tenant.
+- Test helper change: `_call_token_helper.mint()/headers()` default to a
+  fresh `call_id` per request (was the shared `"test-call"`), so per-call
+  budgets don't bleed between unrelated requests or re-runs.
+
+Verified 2026-12-11 against real Postgres/Redis: 163/163 passing (100
+before), including `test_tool_gating.py` 48/48,
+`test_untrusted_tool_content.py` 13/13, and 2 new `test_booking.py` cases
+(opt-out suppression, agent_name masking). Existing tests changed only where
+the schema legitimately changed: cancel/reschedule calls meant to act now
+send `confirmed: true`, and the real-key KB test reads the new envelope.
+
 ## Rate limiting
 
 Closes `infra/observability/SECURITY_AUDIT.md` section 4's "no rate

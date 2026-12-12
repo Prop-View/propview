@@ -77,7 +77,7 @@ class Scenario:
 
 
 async def run_scenario(scenario: Scenario, tool_router_url: str = "http://localhost:8000") -> tuple[bool, str, ScenarioResult]:
-    tool_client = ToolRouterClient(base_url=tool_router_url, tenant_id=scenario.tenant_id)
+    tool_client = ToolRouterClient(base_url=tool_router_url, tenant_id=scenario.tenant_id, call_id=f"e2e-{scenario.name}")
     remote_tools = await tool_client.fetch_gemini_tools()
     # Must merge in the local-only transfer_to_human_agent declaration the
     # same way main.py does -- omitting this was a real bug caught while

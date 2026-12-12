@@ -22,18 +22,21 @@ from __future__ import annotations
 from datetime import datetime, timedelta
 
 import asyncpg
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, ConfigDict, Field
 
 from calendar_client import parse_iso_datetime
 from tools._calendar_context import get_calendar_client
 
 
 class CheckCalendarSlotsArgs(BaseModel):
+    model_config = ConfigDict(extra="forbid")  # PV-AI-05
+
     earliest: str | None = Field(
-        None, description="ISO 8601 datetime to start searching from; defaults to now if omitted."
+        None, max_length=40, description="ISO 8601 datetime to start searching from; defaults to now if omitted."
     )
     preferred_start: str | None = Field(
         None,
+        max_length=40,
         description=(
             "ISO 8601 datetime the caller specifically asked for, e.g. '2026-12-18T14:00:00'. "
             "Set this whenever the caller names a time, rather than putting it in 'earliest'. "
@@ -46,7 +49,7 @@ class CheckCalendarSlotsArgs(BaseModel):
 
 
 async def check_calendar_slots(
-    connection: asyncpg.Connection, args: CheckCalendarSlotsArgs, tenant_id: str = "default"
+    connection: asyncpg.Connection, args: CheckCalendarSlotsArgs, *, tenant_id: str
 ) -> dict:
     client = await get_calendar_client(connection, tenant_id)
 

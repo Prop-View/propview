@@ -1,0 +1,25 @@
+# PV-SEC-01: gitleaks configuration (CI job `secret-scan` in
+# .github/workflows/security.yml). Extends the default ruleset; the
+# allowlist covers ONLY values that are deliberately public test/dev
+# fixtures. Never allowlist a path wholesale where real secrets could land.
+
+[extend]
+useDefault = true
+
+[allowlist]
+description = "Deliberate, non-secret test and local-dev fixtures"
+regexTarget = "match"
+regexes = [
+  # Test-only Fernet key used by CI env and test setdefault() calls.
+  '''FG6ZzLBZnosF1kPSMHKpkDwpdPrinkzVBQ5I9CdMHEE=''',
+  # Local docker-compose / CI placeholder tokens (see tests/security).
+  '''local-(service|platform-operator|postgres|grafana)-(token|password)''',
+  '''ci-(test|platform)-token''',
+  '''devpassword''',
+]
+paths = [
+  # Lockfiles carry sha256 package hashes that trip generic-entropy rules.
+  '''(^|/)requirements\.lock$''',
+  '''(^|/)package-lock\.json$''',
+  '''(^|/)\.terraform\.lock\.hcl$''',
+]

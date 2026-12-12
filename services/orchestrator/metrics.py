@@ -16,6 +16,9 @@ from __future__ import annotations
 
 import json
 import asyncio
+import hmac
+import ipaddress
+import logging
 import os
 import threading
 from http.server import ThreadingHTTPServer
@@ -28,6 +31,49 @@ from call_lifecycle import active_call_count, is_draining, request_drain
 
 _metrics_server_started = False
 _metrics_server: ThreadingHTTPServer | None = None
+logger = logging.getLogger("metrics")
+
+# PV-AUTH-07 (2026-12-11). The server used to bind every interface, and
+# POST /drain -- which stops the worker accepting calls -- had no
+# authentication at all; workers run with host networking, so anything
+# that could reach the VM's port 9090 could take capacity offline.
+#
+# - Binds 127.0.0.1 by default. METRICS_BIND_HOST overrides it, e.g.
+#   0.0.0.0 inside a container whose Prometheus scrapes it over the
+#   container network (docker-compose). Only do that where the network
+#   itself is private / firewalled.
+# - POST /drain is accepted from a loopback client (worker_entrypoint.py,
+#   the only caller, runs in the same container/host), OR with
+#   "Authorization: Bearer <DRAIN_TOKEN>" (constant-time compare) when
+#   DRAIN_TOKEN is set. Anything else is 403. Fail closed: an unset
+#   DRAIN_TOKEN means loopback only, never "open".
+DEFAULT_BIND_HOST = "127.0.0.1"
+
+
+def metrics_bind_host() -> str:
+    return os.environ.get("METRICS_BIND_HOST", "").strip() or DEFAULT_BIND_HOST
+
+
+def _is_loopback(address: str) -> bool:
+    try:
+        ip = ipaddress.ip_address(address)
+    except ValueError:
+        return False
+    if isinstance(ip, ipaddress.IPv6Address) and ip.ipv4_mapped is not None:
+        ip = ip.ipv4_mapped
+    return ip.is_loopback
+
+
+def drain_authorized(client_address: str, authorization_header: str | None) -> bool:
+    if _is_loopback(client_address):
+        return True
+    token = os.environ.get("DRAIN_TOKEN", "")
+    if not token or not authorization_header:
+        return False
+    scheme, _, presented = authorization_header.partition(" ")
+    if scheme.lower() != "bearer" or not presented:
+        return False
+    return hmac.compare_digest(presented.strip().encode(), token.encode())
 
 
 class WorkerMetricsHandler(MetricsHandler):
@@ -108,6 +154,10 @@ class WorkerMetricsHandler(MetricsHandler):
         if urlsplit(self.path).path != "/drain":
             self.send_error(404)
             return
+        if not drain_authorized(self.client_address[0], self.headers.get("Authorization")):
+            logger.warning("Rejected POST /drain from non-loopback client without a valid DRAIN_TOKEN")
+            self._json_response(403, {"error": "forbidden"})
+            return
         active_calls = request_drain()
         self._json_response(202, {"status": "draining", "active_calls": active_calls})
 
@@ -116,7 +166,7 @@ def _serve_metrics(server: ThreadingHTTPServer) -> None:
     server.serve_forever()
 
 
-def start_metrics_server(port: int = 9090) -> None:
+def start_metrics_server(port: int = 9090, host: str | None = None) -> None:
     """Starts prometheus_client's built-in /metrics HTTP endpoint in a
     background thread. Call once per process; safe to call more than
     once (a no-op after the first call).
@@ -134,7 +184,7 @@ def start_metrics_server(port: int = 9090) -> None:
     global _metrics_server_started, _metrics_server
     if _metrics_server_started:
         return
-    _metrics_server = ThreadingHTTPServer(("", port), WorkerMetricsHandler)
+    _metrics_server = ThreadingHTTPServer((host or metrics_bind_host(), port), WorkerMetricsHandler)
     thread = threading.Thread(target=_serve_metrics, args=(_metrics_server,), daemon=True)
     thread.start()
     _metrics_server_started = True
@@ -175,4 +225,9 @@ TOOL_LATENCY_SECONDS = Histogram(
 )
 
 FALLBACK_SWITCHES = Counter("propview_fallback_switches_total", "Cascaded fallback (PROP-501/502) switches", ["tenant_id"])
+GUARDRAIL_EVENTS = Counter(
+    "propview_guardrail_events_total",
+    "Compliance/guardrail events (Fair Housing, prompt injection, card number, output checks); PV-LOG-02",
+    ["tenant_id", "event_type", "enforced"],
+)
 HUMAN_TRANSFERS = Counter("propview_human_transfers_total", "Human broker transfers (PROP-503)", ["tenant_id", "outcome"])

@@ -41,7 +41,7 @@ TEST_PHONE = "+15125559999"
 
 
 async def main() -> None:
-    tool_client = ToolRouterClient(base_url="http://localhost:8000", tenant_id=TEST_TENANT)
+    tool_client = ToolRouterClient(base_url="http://localhost:8000", tenant_id=TEST_TENANT, call_id="lead-qualification-live")
     gemini_tools = await tool_client.fetch_gemini_tools()
 
     tool_calls_seen: list[ToolCallRequest] = []

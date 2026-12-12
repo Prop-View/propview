@@ -122,9 +122,10 @@ async def test_closing_an_empty_utterance_does_nothing():
 
 @pytest.mark.asyncio
 async def test_fair_housing_shadow_mode_logs_but_does_not_suppress():
-    """Default. The filter has never run against real caller audio, so a
-    false positive must not cut the agent off mid-sentence."""
-    orch = _make(utterance_settle_seconds=0.01)
+    """Opt-in since PV-AI-07 (2026-12-11; was the default). Shadow mode
+    stays available via FAIR_HOUSING_ENFORCE=false for measuring the
+    filter against real caller audio."""
+    orch = _make(utterance_settle_seconds=0.01, fair_housing_enforce=False)
     orch._start_fair_housing_response = MagicMock()
 
     _say(orch, "caller", "Is this a good neighborhood for Hispanic families?")
@@ -132,6 +133,18 @@ async def test_fair_housing_shadow_mode_logs_but_does_not_suppress():
 
     orch._start_fair_housing_response.assert_not_called()
     assert orch._suppress_gemini_audio is False
+
+
+@pytest.mark.asyncio
+async def test_fair_housing_enforces_by_default():
+    """PV-AI-07: a CallOrchestrator built without the flag enforces."""
+    orch = _make(utterance_settle_seconds=0.01)
+    orch._start_fair_housing_response = MagicMock()
+
+    _say(orch, "caller", "Is this a good neighborhood for Hispanic families?")
+    orch._complete_utterance("caller")
+
+    orch._start_fair_housing_response.assert_called_once()
 
 
 @pytest.mark.asyncio

@@ -523,6 +523,188 @@ behavior remain unverified against a live SIP participant; the local
 environment also lacks the declared `livekit-agents` package for a
 worker runtime test.
 
+## Security controls (2026-12-11)
+
+Control IDs are from `docs/security/tools/gen_control_matrix.py`. Every
+behaviour change is listed here because each is audible on a call.
+
+**Verified 2026-12-11**: against real local Postgres (propview_app role,
+RLS) and real Redis: orchestrator 228/228 non-live tests passing (was 140),
+compliance 161/161 (was 69), fallback-pipeline 19/19 unchanged;
+`ruff@0.17.6 check services tests db` clean. **No live call** (LiveKit,
+real Gemini, real SIP) has exercised any of this yet.
+
+### System recordings — `system_clips.py`, `system_audio/`, `generate_system_clips.py`
+
+Everything below that *speaks* plays a committed WAV, never model speech,
+so the words are the same every time on either engine. The texts live in
+`system_clips.py` (single source of truth); re-render with
+`python generate_system_clips.py --voice <voice>` after any edit.
+
+**Gap, stated plainly:** the committed clips are *interim* macOS `say`
+renders (voice Samantha, `--engine say`), audibly a different speaker
+from the agent. On 2026-12-11 the Gemini Live endpoint returned HTTP 404
+for both `gemini-3.8-live` and `gemini-3.1-flash-live-preview` on the
+available key, so the production-voice renders could not be made.
+Re-run `generate_system_clips.py --voice Kore` (it transcribes each
+render back and rejects wording drift, like the Fair Housing generator)
+as soon as a working key exists. None of the clips names the agency:
+names are per-tenant and a recording cannot carry one safely; the agent's
+own greeting, which follows immediately, names it.
+
+### PV-DISC-01: opening disclosure and consent log
+
+- On the first caller audio track the orchestrator plays
+  `opening_disclosure.wav` ("...you're speaking with an automated AI
+  assistant, and this call is transcribed... privacy notice is available
+  on request... ask to speak with a person at any time"). "Transcribed",
+  not "recorded": no audio recording exists anywhere (no LiveKit egress).
+- Then the greeting kickoff is sent (a variant telling the model the
+  notice has played), then the existing 0.5s holdoff applies.
+- After it plays, two `consent_records` rows (`recording`,
+  `data_processing`; `verbal`, granted, `call_id`, evidence
+  `{opening_version, played_at, path: gemini|fallback, disclosed}`) are
+  written through `tenant_connection()`. A failed write is logged, never
+  fatal. `OPENING_SCRIPT_VERSION` must be bumped with any wording change.
+- A missing/invalid clip degrades to the old prompt-only disclosure,
+  logs `opening_disclosure_unavailable` at ERROR, and writes **no**
+  consent row.
+- **Behaviour change:** callers hear ~14s of notice (interim clip
+  length) before the agent greets them, and **caller audio is not
+  forwarded to the model until it ends** -- a caller talking over the
+  notice is not heard. The greeting now starts ~14s later than before.
+- **Residual:** "continuing = consent" is the only consent signal. A
+  spoken objection is detected heuristically (`consent_objection`
+  compliance event, log) but triggers nothing; the caller can ask for a
+  person (PV-DISC-03).
+- Tests: `tests/test_disclosure_logged.py` (10), `tests/test_call_opening.py` (unchanged, 12).
+
+### PV-PRIV-01: log redaction — `log_redaction.py`
+
+Record factory installed by `call_session.py` redacts every log record in
+the process (phones -> `<PHONE:hmac10>` keyed by `LOG_HASH_KEY`, emails,
+card-like digit runs, SSNs), including exception text; `log_event`
+payloads are redacted too. Call sites fixed: tool calls log name +
+argument keys only; the Fair Housing shadow log has no utterance; the
+worker's SIP attribute dump hashes values; participant identities
+(`sip_+1...`) are redacted. Regex only: a bare **name** in free text is
+not caught (residual) -- which is why the call sites stop logging values.
+Tests: `tests/test_log_redaction.py` (16).
+
+### PV-PRIV-03: Redis context minimisation — `conversation_context.py`
+
+Lines are masked before `RPUSH` (Luhn card detector, regex phone/email,
+then Presidio on a dedicated single worker thread, off the audio event
+loop) and `CallOrchestrator.aclose()` deletes `call_context:<call_id>`
+at call end; the 4h TTL remains only as a crash safety net. Presidio's
+phone recognizer was found to *skip* 555-01xx numbers, hence the regex
+pass first. Known over-masking: Presidio tags some place names as
+PERSON ("North Austin"), same as the Postgres copy already did.
+Redis AUTH/TLS is infra's (not done here).
+Tests: `tests/test_conversation_context.py` (9, 3 new).
+
+### PV-PRIV-05: card numbers — `../compliance/guardrails.py`
+
+Luhn-valid 13-19 digit runs, as digits or spoken words, are masked in
+every transcript copy (memory, Redis, Postgres, broker SMS) at
+`_flush_transcript_buffer`, recorded as a `pci_card_number`
+compliance_event, and the caller hears `pan_warning.wav` once per call
+(replacing the model's reply to it). **Residual:** the audio already
+reached the speech model; a number split across two utterances is not
+joined. Tests: `../compliance/tests/test_pan_detection.py` (16),
+`tests/test_caller_guardrails.py` (PAN cases).
+
+### PV-AI-03 / PV-AI-07: input guardrail, Fair Housing enforcing
+
+Heuristic prompt-injection patterns on finished caller utterances ->
+`prompt_injection` compliance_event every hit; the 3rd hit
+(`INJECTION_ESCALATE_AFTER`) transfers to the broker if configured,
+otherwise plays `injection_steer.wav` in place of the model's reply.
+**Behaviour change (PV-AI-07):** `FAIR_HOUSING_ENFORCE` now defaults to
+**true** (was shadow mode) -- the caller-side filter's real-audio
+verification is still outstanding, so a false positive now replaces a
+legitimate answer. Set `false` to return to shadow mode.
+Tests: `../compliance/tests/test_injection_guardrail.py` (51, incl. escalation/consent-objection phrases),
+`tests/test_caller_guardrails.py` (9), `tests/test_utterance_delimiting.py` (13, 1 new).
+
+### PV-AUTH-07: metrics/health server — `metrics.py`
+
+Binds `127.0.0.1` by default (`METRICS_BIND_HOST` to override);
+`POST /drain` is 403 unless the client is loopback or presents
+`Authorization: Bearer $DRAIN_TOKEN` (constant-time compare; unset token
+= loopback only). `worker_entrypoint.py` (the only caller, same
+container) is loopback and also sends the token when set.
+**Infra must:** set `METRICS_BIND_HOST=0.0.0.0` for the docker-compose
+orchestrator, whose Prometheus scrapes it over the compose network
+(otherwise scraping stops; the compose healthcheck uses 127.0.0.1 and
+keeps working), and keep 9090 firewalled on GCE.
+Tests: `tests/test_metrics.py` (18, 12 new, incl. a real-HTTP 403).
+
+### PV-DISC-04: kill switch — `kill_switch.py`
+
+Redis keys `propview:killswitch:global` / `propview:killswitch:tenant:{id}`
+(presence = off; JSON `{reason,set_by,set_at}`) or `AI_KILL_SWITCH=1`.
+Checked in `call_session.py` before any Gemini session is opened and
+polled every `KILL_SWITCH_POLL_SECONDS` (5) mid-call. Disabled -> notice
+clip, then transfer to the tenant broker number, else goodbye and the
+room is deleted (hangs up the SIP leg). Redis unreachable -> **fail
+open** with an ERROR log on every check. The Admin API writes the keys
+(not this service). Tests: `tests/test_kill_switch.py` (15).
+
+### PV-COST-01: call limits
+
+`MAX_CALL_SECONDS` (default **1200**): warning clip ~60s before (waits
+for a gap in the agent's speech), then transfer if a broker is
+configured, else goodbye + hang-up. Silence: `IDLE_PROMPT_SECONDS`
+(default **60**) with no caller *or* agent activity -> "Are you still
+there?", then `IDLE_END_AFTER_PROMPT_SECONDS` (20) -> goodbye + hang-up.
+**Behaviour change:** calls longer than 20 minutes, or with 80s of
+mutual silence, now end. Not done: max turns, per-number/per-tenant
+concurrency caps, daily minute budgets, alerts.
+Tests: `tests/test_call_limits.py` (8).
+
+### PV-PRIV-09: broker SMS — `pre_transfer_summary.py`
+
+The pre-transfer SMS no longer contains transcript text (was: the
+caller's last 3 lines, unmasked). It carries the caller's number, the
+model's reason (regex-redacted, 200 chars max) and the structured lead
+fields (intent/budget/timeline/priority). **Behaviour change** for
+brokers. Tests: `tests/test_pre_transfer_summary.py` (7).
+
+### PV-DISC-03: deterministic escalation
+
+A finished caller utterance asking for a person ("talk to a real
+person", "agent", "representative", "operator", ...) or keypad **0**
+(LiveKit `sip_dtmf_received`) mutes the model, plays
+`transfer_connecting.wav`, and transfers -- no model involvement. A
+concurrent model `transfer_to_human_agent` call gets
+`{"status": "transfer_in_progress"}`, never a second transfer. No broker
+number -> nothing deterministic happens (the model answers as before);
+a failed transfer hands the call back to the model. DTMF delivery has
+**not** been verified on a real SIP trunk. Not built: voicemail/callback
+capture when no broker or after hours.
+Tests: `tests/test_deterministic_escalation.py` (9).
+
+### PV-AI-10: fallback parity
+
+All of the above runs in the orchestrator on the shared event
+vocabulary, so the cascaded fallback gets the same opening, input and
+output guardrails, and deterministic escalation -- the only route to a
+person on the fallback, which has no tools.
+Tests: `tests/test_fallback_parity.py` (4, real `CascadedFallbackSession`).
+
+### PV-AI-04: output guardrail (light)
+
+Finished agent utterances are checked for denial of AI status, prompt
+leakage (phrases + an 8-word verbatim run of the system prompt with
+quoted examples excluded; no canary, since the prompt is not this
+service's), and prohibited claims (guaranteed appreciation, school
+quality, neighbourhood steering, legal/tax advice) -> `output_*`
+compliance_events. Only an AI-status denial gets a spoken correction
+(`ai_identity_correction.wav`, at most 2 per call). The offending audio
+has already been heard -- this records and corrects, it does not prevent.
+Tests: `../compliance/tests/test_output_guardrail.py` (25), `tests/test_caller_guardrails.py`.
+
 ## Definition of Done (from Sprint Plan)
 
 - [x] Orchestrator event loop connects LiveKit audio frames to Gemini.
@@ -634,3 +816,13 @@ worker runtime test.
       browser-softphone problem). Real PSTN-side echo, if any, is the
       telco/SIP trunk's concern, not this service's. See
       `../vap-sidecar/README.md`.
+- [x] Security controls 2026-12-11 (PV-DISC-01, PV-PRIV-01/03/05/09,
+      PV-AI-03/04/07/10, PV-AUTH-07, PV-DISC-03/04, PV-COST-01) --
+      unit/integration-tested against real Postgres/Redis, 228/228.
+- [ ] System clips rendered in the production voice (interim macOS
+      `say` renders committed; Gemini Live returned HTTP 404 on the
+      available key 2026-12-11).
+- [ ] Opening disclosure, kill switch, limits, DTMF-0 escalation and the
+      guardrail clips heard on a real SIP call.
+- [ ] Voicemail/callback capture when no broker is configured or after
+      hours (PV-DISC-03 remainder).

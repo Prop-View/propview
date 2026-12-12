@@ -16,6 +16,7 @@ import pytest
 import pytest_asyncio
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent.parent / "gemini-client"))
 
 from conversation_context import ConversationContextStore
 
@@ -36,14 +37,14 @@ async def test_append_and_get_lines_preserves_order(store):
     call_id = unique_call_id()
     await store.append_line(call_id, "caller", "Hi, I'm looking for a house")
     await store.append_line(call_id, "agent", "Great, what area are you interested in")
-    await store.append_line(call_id, "caller", "North Austin")
+    await store.append_line(call_id, "caller", "Three bedrooms please")
 
     lines = await store.get_lines(call_id)
     assert [line.speaker for line in lines] == ["caller", "agent", "caller"]
     assert [line.text for line in lines] == [
         "Hi, I'm looking for a house",
         "Great, what area are you interested in",
-        "North Austin",
+        "Three bedrooms please",
     ]
     assert all(line.interrupted is False for line in lines)
 
@@ -103,3 +104,54 @@ async def test_list_is_trimmed_to_max_lines(store):
     assert lines[-1].text == f"line {MAX_LINES + 19}"
 
     await store.clear(call_id)
+
+
+# ---------------------------------------------------------------------
+# PV-PRIV-03: what reaches Redis is masked, and it is gone at call end.
+# ---------------------------------------------------------------------
+
+
+@pytest.mark.asyncio
+async def test_stored_lines_are_pii_masked(store):
+    """Real Redis: the raw value in the list never holds the PII."""
+    call_id = unique_call_id()
+    await store.append_line(
+        call_id,
+        "caller",
+        "Call me on +1 555 555 0123 or email jane.doe@example.com, card 4111 1111 1111 1111",
+    )
+    raw = await store._redis.lrange("call_context:" + call_id, 0, -1)
+    assert len(raw) == 1
+    for secret in ("555 0123", "jane.doe@example.com", "4111"):
+        assert secret not in raw[0]
+    assert "<CREDIT_CARD>" in raw[0]
+    await store.clear(call_id)
+
+
+@pytest.mark.asyncio
+async def test_spoken_card_number_is_masked_before_redis(store):
+    call_id = unique_call_id()
+    await store.append_line(call_id, "caller", "four one one one one one one one one one one one one one one one")
+    lines = await store.get_lines(call_id)
+    assert lines[0].text == "<CREDIT_CARD>"
+    await store.clear(call_id)
+
+
+@pytest.mark.asyncio
+async def test_context_cleared_on_call_end():
+    """CallOrchestrator.aclose() deletes the call's context key."""
+    from unittest.mock import MagicMock
+
+    from orchestrator import CallOrchestrator
+
+    class Room:
+        name = unique_call_id()
+
+    context = ConversationContextStore(redis_url="redis://localhost:6379")
+    orch = CallOrchestrator(room=Room(), gemini_session=MagicMock(), conversation_context=context)
+    orch._publish_source = MagicMock()
+    orch._transcript_buffer["caller"] = "I want a two bedroom condo"
+    await orch.aclose()  # flushes the buffer to Redis, then must delete it
+
+    assert await context._redis.exists("call_context:" + Room.name) == 0
+    await context.aclose()

@@ -67,7 +67,7 @@ async def benchmark_tool_round_trip() -> list[float]:
     """Pure Tool Router latency: HTTP request in, real Postgres query,
     response out. No Gemini involved -- isolates the DB-query component
     the plan's <900ms / 350ms-DB-timeout targets name explicitly."""
-    tool_client = ToolRouterClient(base_url=TOOL_ROUTER_URL, tenant_id=TENANT_ID)
+    tool_client = ToolRouterClient(base_url=TOOL_ROUTER_URL, tenant_id=TENANT_ID, call_id="latency-benchmark")
     samples_ms: list[float] = []
     try:
         for _ in range(TOOL_ROUND_TRIP_ITERATIONS):
@@ -85,7 +85,7 @@ async def benchmark_full_turn_latency() -> list[float]:
     send_text() to the first AudioChunk that arrives after the tool
     round trip completes (i.e. the real spoken answer, not any filler
     audio that might play during the wait)."""
-    tool_client = ToolRouterClient(base_url=TOOL_ROUTER_URL, tenant_id=TENANT_ID)
+    tool_client = ToolRouterClient(base_url=TOOL_ROUTER_URL, tenant_id=TENANT_ID, call_id="latency-benchmark")
     gemini_tools = build_gemini_tools(await tool_client.fetch_gemini_tools())
     samples_ms: list[float] = []
 

@@ -30,10 +30,11 @@ from pathlib import Path
 from typing import Literal
 
 import asyncpg
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, ConfigDict, Field
 
 from db import record_to_dict
-from tools._lead_context import ensure_contact_and_lead
+from tools._lead_context import ensure_contact_and_lead, require_visible_property
+from tools._pii_masking import mask_non_name_pii
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent.parent / "lead-engine"))
 from lead_scoring import score_lead  # noqa: E402
@@ -50,19 +51,22 @@ class UpdateLeadQualificationArgs(BaseModel):
     a single all-at-once submission. Only non-null fields overwrite the
     lead's existing state (see the COALESCE update below)."""
 
-    caller_full_name: str | None = None
+    model_config = ConfigDict(extra="forbid")  # PV-AI-05
+
+    caller_full_name: str | None = Field(None, max_length=120)
     intent: Intent | None = None
-    budget_min: float | None = Field(None, ge=0)
-    budget_max: float | None = Field(None, ge=0)
+    budget_min: float | None = Field(None, ge=0, le=1_000_000_000)
+    budget_max: float | None = Field(None, ge=0, le=1_000_000_000)
     timeline: Timeline | None = None
     decision_maker: DecisionMaker | None = None
-    property_id: int | None = None
+    property_id: int | None = Field(None, ge=1, le=2**63 - 1)
 
 
 async def update_lead_qualification(
     connection: asyncpg.Connection,
     args: UpdateLeadQualificationArgs,
-    tenant_id: str = "default",
+    *,
+    tenant_id: str,
     caller_phone_number: str | None = None,
     lead_id: int | None = None,
 ) -> dict:
@@ -79,8 +83,11 @@ async def update_lead_qualification(
     if not caller_phone_number:
         raise ValueError("caller_phone_number is required to identify the contact")
 
+    await require_visible_property(connection, tenant_id, args.property_id)
+    # PV-PRIV-02: the name is intended content of contacts.full_name, but a
+    # card/phone/SSN the model stuffed into it is not.
     contact_id, lead_id = await ensure_contact_and_lead(
-        connection, tenant_id, caller_phone_number, lead_id, args.caller_full_name
+        connection, tenant_id, caller_phone_number, lead_id, mask_non_name_pii(args.caller_full_name)
     )
 
     lead_row = await connection.fetchrow(

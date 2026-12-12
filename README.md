@@ -92,8 +92,10 @@ either source.
   `infra/observability/SECURITY_AUDIT.md` §3).
 
 - **Post-plan additions** (Jira PROP-50/51/52, no Sprint Plan equivalent)
-  — done: service-to-service authentication (per-tenant admin-api keys,
-  a shared internal secret for the Tool Router), per-tenant agency
+  — done: service-to-service authentication (per-tenant admin-api keys;
+  for the Tool Router, a shared internal secret **plus**, since 2026-12-10,
+  a per-call Ed25519-signed token that alone determines tenant/caller —
+  see `services/tool-router/README.md` "Per-call context token"), per-tenant agency
   branding (moved out of a process-level env var and into Postgres), and
   per-tenant rate limiting (Redis fixed-window counters on both admin-api
   and the Tool Router). All three came directly out of the security

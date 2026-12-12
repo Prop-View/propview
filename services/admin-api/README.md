@@ -368,6 +368,114 @@ live Postgres/Redis health checks. SMTP and Google's token endpoint are
 stubbed only at their outbound API boundaries; no external account is
 claimed as live-verified.
 
+## Security controls (2026-12-11)
+
+Controls from `docs/security/tools/gen_control_matrix.py`, implemented in
+this service and in migrations 021/022. New settings are listed at the end
+of `.env.example`.
+
+- **PV-AUTH-06 -- DB least privilege (migration 021).** `propview_app` can
+  no longer EXECUTE the registry writers (`platform_ensure_tenant`,
+  `platform_upsert_tenant`, `platform_set/remove_tenant_phone_number`).
+  They belong to the NOLOGIN role `propview_platform`, reached only by the
+  login role `propview_platform_admin` through `PLATFORM_DATABASE_URL`
+  (`db.platform_connection()`), used by the operator endpoints alone; unset
+  -> those endpoints answer 503, never fall back to the app role, and a
+  superuser/BYPASSRLS URL is refused. `platform_register_tenant` /
+  `platform_activate_tenant` now refuse any slug other than the RLS-scoped
+  `app.tenant_id`. Tenant self-deletion uses the new
+  `platform_suspend_current_tenant()`. The call path (resolve/list
+  functions) is unchanged. `audit_log` is INSERT/SELECT-only for
+  `propview_app`, its actor FK is dropped (deleting a user no longer
+  rewrites audit rows), tenant deletion no longer deletes it, and only the
+  platform-only `platform_purge_audit_log()` can remove rows.
+  `propview_platform_admin` has no password in the migration: set it from
+  the secret manager wherever password auth is enforced.
+- **PV-AUTH-01 -- admin auth.** TOTP MFA (`mfa.py`; enroll -> confirm ->
+  `mfa_code`/`recovery_code` required at login), secrets MultiFernet-
+  encrypted, 10 SHA-256-hashed one-time recovery codes, replay of an
+  accepted step refused. `MFA_REQUIRED_FOR_OWNERS` (default **false**, so
+  existing owners are not locked out): when true, an owner without MFA can
+  reach only `/auth/{tenant}/mfa*`, `/me`, `/logout`, `/reauthenticate`
+  (403 `mfa_enrollment_required`). Bundled common-password screen
+  (`password_policy.py`, `data/`) on signup, reset and invite accept -- no
+  network call; a breached password not in the list is accepted. Per-account
+  lockout (10 failures / 15 min, Redis, identical for unknown accounts) on
+  top of the per-IP budget. Forwarded client IPs are trusted only from
+  `TRUSTED_PROXY_IPS` (uvicorn's `ProxyHeadersMiddleware`); run uvicorn
+  with a matching `--forwarded-allow-ips`. Duplicate-slug signup returns
+  the same 200 as success and emails the requester instead of a 409.
+- **PV-AUTH-02 -- sessions.** 30-minute idle timeout
+  (`SESSION_IDLE_MINUTES`) on top of the 8 h absolute TTL. Re-auth within
+  10 min (`POST /auth/{tenant}/reauthenticate`: password, or TOTP/recovery
+  code once MFA is on; login counts) is required for privacy export/delete,
+  subject export/delete, webhook create/rotate (both reveal a secret), MFA
+  enroll/disable/recovery-code regeneration and tenant kill-switch changes;
+  otherwise 403 `reauth_required`. Machine API keys are exempt (cannot
+  re-auth interactively). Account-link tokens are only accepted in POST
+  bodies; `ACCOUNT_LINK_TOKEN_IN_FRAGMENT=true` moves them to `#token=` in
+  emails once the dashboard reads the fragment.
+- **PV-TEL-03 / PV-CONS-01 -- `POST /webhooks/twilio/sms`**
+  (`twilio_webhooks.py`): `X-Twilio-Signature` checked with twilio's
+  `RequestValidator` against `PUBLIC_BASE_URL` + path; unset token/URL ->
+  500, bad/missing signature -> 403. STOP-family keywords append a
+  `consent_records` row (marketing, granted=false); START/UNSTOP
+  granted=true; HELP replies with TwiML help text. Contract: a contact's
+  latest `purpose='marketing'` row decides; granted=false = no marketing
+  or nurture SMS.
+- **PV-AI-01 (admin side)** -- `agency_name` (<= 80) and `greeting`
+  (<= 500) are validated at write time (`prompt_inputs.py`): single line,
+  printable, no markup/template characters, no instruction-like wording.
+- **PV-TEL-04** -- `broker_transfer_number` must be NANP, non-premium
+  (900, 976 exchange, 500/52x/533/544/566/577/588 PCS, 700, N11 refused),
+  US only unless `TRANSFER_ALLOWED_COUNTRIES` / `..._INTERNATIONAL_PREFIXES`
+  allow more (Caribbean NANP and Canada count as international).
+- **PV-DISC-04** -- kill-switch API (`kill_switch.py`): Redis keys
+  `propview:killswitch:global` / `propview:killswitch:tenant:{id}`, value
+  `{"reason","set_by","set_at"}`; operator sets/clears both, owners their
+  own tenant (not one the platform set); every change audited.
+- **PV-APPSEC-01/02** -- `http_hardening.py`: nosniff, `Referrer-Policy:
+  no-referrer`, `X-Frame-Options: DENY`, `Cache-Control: no-store`, API CSP
+  `default-src 'none'; frame-ancestors 'none'` (not on `/docs`), HSTS when
+  `HSTS_ENABLED`; 1 MiB body limit (5/6/11 MiB on listing JSON, CSV and
+  document uploads); 422 bodies carry only `type`/`loc`/`msg`.
+- **PV-PRIV-07** -- `POST /admin/tenants/{id}/privacy/subjects/{export,delete}`
+  (`dsar.py`) by phone or email, owner + recent re-auth, audited by id.
+  Keeps billing `usage_events` and an SMS-opt-out suppression stub; Google
+  Calendar events are reported, not deleted. NEEDS LEGAL REVIEW.
+- **PV-PRIV-02 (admin part)** -- `source_type=transcript` knowledge uploads
+  and `leads.notes` are masked with `../compliance/pii_masking.py` before
+  embedding/storage (`pii.py`); without Presidio + `en_core_web_sm` those
+  writes fail closed with 503.
+- **PV-AUTH-05** -- PKCE S256 on the Google flow (verifier encrypted,
+  single use); opt-in browser binding cookie (`GOOGLE_OAUTH_BROWSER_BINDING`).
+- **PV-APPSEC-03** -- deliveries add `X-Propview-Webhook-Signature:
+  t=<unix>,v1=<hmac_sha256(secret, "<t>." + body)>` and
+  `X-Propview-Timestamp` (receivers: reject |now - t| > 300 s); the old
+  `X-Propview-Signature: sha256=...` is still sent, deprecated. The
+  connection is pinned to the validated IP (Host header + TLS SNI keep the
+  hostname, so certificate verification is unchanged).
+
+Also fixed in passing: `db.py`'s pool never registered the pgvector codec,
+so every real knowledge-document upload failed with `DataError` at insert
+(found by the PV-PRIV-02 test); the phase-3 broker-number test generated
+random NXX codes that could start with 0/1.
+
+**Verified 2026-12-11**: full suite 165/165 against real Postgres + Redis
+as `propview_app` (baseline before these changes 71/71), plus
+`db/migrations/tests` 16/16 (12 new privilege tests run as the real
+`propview_app` / `propview_platform_admin` roles) and
+`services/data-retention/tests` 5/5. New files: test_mfa.py 15,
+test_session_idle_timeout.py 5, test_twilio_webhook_signature.py 11
+(signed with twilio's own `compute_signature`), test_prompt_input_validation.py
+21, test_transfer_destination_validation.py 21, test_kill_switch_api.py 4,
+test_error_no_echo.py 4, test_dsar_subject.py 4, test_pii_masking_admin.py 3
+(real Presidio/spaCy; embedding call faked at the provider boundary),
+test_oauth_pkce.py 2 (Google token endpoint faked), test_webhook_signature_v1.py
+4 (one real pinned HTTPS request to example.com). Not verified: a real
+Twilio-originated webhook, a real Google PKCE exchange, Docker image
+(needs the compliance module + spaCy model, see the gap below).
+
 ## Definition of Done (from Sprint Plan)
 
 - [x] Tenant Admin API endpoints for uploading listings and calendar keys.
@@ -407,3 +515,15 @@ billing, passed 31/31 against real Postgres and Redis using the
 `propview_app` role (`NOSUPERUSER NOBYPASSRLS`). Razorpay API calls were
 checked with a fake HTTP boundary; no external payment or webhook was
 claimed as verified.
+
+Security gaps recorded 2026-12-11 (see "Security controls" above):
+
+- [ ] Admin API Docker image cannot mask PII: `Dockerfile` copies only
+      `services/admin-api/`, so `../compliance/pii_masking.py` and the
+      spaCy model are absent -- transcript uploads and lead-note edits
+      return 503 there until the image includes both.
+- [ ] Dashboard: MFA prompts (`mfa_required`, `mfa_enrollment_required`),
+      re-auth prompt (`reauth_required`), fragment tokens, and
+      `credentials: 'include'` on calendar connect are not built yet.
+- [ ] Audit log is append-only but not hash-chained (PV-LOG-01 target).
+- [ ] Inbound Twilio webhook not yet exercised by real Twilio traffic.

@@ -1,0 +1,3 @@
+# PV-TEL-02: SIP TLS certificate + private key mounted into livekit-sip.
+# Never commit key material.
+tls/

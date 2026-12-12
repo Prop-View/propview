@@ -36,6 +36,8 @@ os.environ.setdefault("TWILIO_AUTH_TOKEN", "token_test")
 os.environ.setdefault("TWILIO_SMS_FROM_NUMBER", "+15125550000")
 os.environ.setdefault("INTERNAL_SERVICE_TOKEN", "test-internal-token")
 
+import _call_token_helper as call_tokens  # noqa: E402  (installs CALL_TOKEN_PUBLIC_KEY)
+
 import asyncio
 
 import asyncpg
@@ -112,13 +114,8 @@ def property_id(client):
 def call_tool(client, name, args, caller_phone_number=None, lead_id=None):
     return client.post(
         "/tools/call",
-        json={
-            "name": name,
-            "args": args,
-            "tenant_id": TEST_TENANT,
-            "caller_phone_number": caller_phone_number,
-            "lead_id": lead_id,
-        },
+        json={"name": name, "args": args},
+        headers=call_tokens.headers(TEST_TENANT, caller_phone_number, lead_id),
     )
 
 
@@ -237,7 +234,8 @@ def test_check_calendar_slots_requires_calendar_configured(client):
     # A tenant with no tenant_settings row at all.
     resp = client.post(
         "/tools/call",
-        json={"name": "check_calendar_slots", "args": {}, "tenant_id": "tenant-with-no-calendar"},
+        json={"name": "check_calendar_slots", "args": {}},
+        headers=call_tokens.headers("tenant-with-no-calendar"),
     )
     assert resp.status_code == 422
 
@@ -387,3 +385,79 @@ def test_book_site_visit_rejects_already_booked_slot(client, property_id):
 
     assert resp.status_code == 422
     assert "no longer available" in resp.json()["detail"]
+
+
+async def _record_marketing_consent(phone: str, granted: bool) -> None:
+    conn = await asyncpg.connect(os.environ["DATABASE_URL"])
+    try:
+        await conn.execute("SELECT set_config('app.tenant_id', $1, false)", TEST_TENANT)
+        contact_id = await conn.fetchval(
+            "INSERT INTO contacts (tenant_id, phone_number) VALUES ($1, $2) "
+            "ON CONFLICT (tenant_id, phone_number) DO UPDATE SET phone_number = EXCLUDED.phone_number RETURNING id",
+            TEST_TENANT,
+            phone,
+        )
+        await conn.execute(
+            "INSERT INTO consent_records (tenant_id, contact_id, purpose, granted, capture_method) "
+            "VALUES ($1, $2, 'marketing', $3, 'verbal')",
+            TEST_TENANT,
+            contact_id,
+            granted,
+        )
+    finally:
+        await conn.close()
+
+
+async def _agent_name_for(phone: str) -> str | None:
+    conn = await asyncpg.connect(os.environ["DATABASE_URL"])
+    try:
+        await conn.execute("SELECT set_config('app.tenant_id', $1, false)", TEST_TENANT)
+        return await conn.fetchval(
+            "SELECT a.agent_name FROM appointments a JOIN leads l ON l.id = a.lead_id "
+            "JOIN contacts c ON c.id = l.contact_id WHERE c.phone_number = $1",
+            phone,
+        )
+    finally:
+        await conn.close()
+
+
+def test_opted_out_contact_gets_the_booking_but_no_confirmation_sms(client, property_id):
+    """PV-CONS-01: a confirmation is transactional (no consent row needed),
+    but a contact whose latest marketing row is granted=false has opted out
+    and gets no text. The booking itself still happens."""
+    phone = "+15555550151"
+    asyncio.run(_record_marketing_consent(phone, granted=False))
+    with patch("calendar_client.build", return_value=_mock_calendar_build()), patch("sms_dispatch.Client") as twilio:
+        resp = call_tool(
+            client,
+            "book_site_visit",
+            {"property_id": property_id, "slot_start": "2026-09-11T11:00:00", "slot_end": "2026-09-11T11:30:00"},
+            caller_phone_number=phone,
+        )
+    assert resp.status_code == 200, resp.text
+    result = resp.json()["result"]
+    assert result["appointment_id"]
+    assert result["confirmation_sms_sent"] is False
+    assert result["confirmation_sms_suppressed"] == "opted_out"
+    twilio.return_value.messages.create.assert_not_called()
+
+
+def test_agent_name_is_stored_without_non_name_pii(client, property_id):
+    """PV-PRIV-02: agent_name is model-authored free text persisted to
+    appointments.agent_name. The name stays; a phone/email/card does not."""
+    phone = "+15555550152"
+    with patch("calendar_client.build", return_value=_mock_calendar_build()), patch("sms_dispatch.Client") as twilio:
+        twilio.return_value.messages.create.return_value = MagicMock(sid="SM_mask_test")
+        resp = call_tool(
+            client,
+            "book_site_visit",
+            {
+                "property_id": property_id,
+                "slot_start": "2026-09-11T13:00:00",
+                "slot_end": "2026-09-11T13:30:00",
+                "agent_name": "Pat Agent 555-555-0153 pat@example.com",
+            },
+            caller_phone_number=phone,
+        )
+    assert resp.status_code == 200, resp.text
+    assert asyncio.run(_agent_name_for(phone)) == "Pat Agent <PHONE_NUMBER> <EMAIL_ADDRESS>"

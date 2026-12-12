@@ -24,15 +24,43 @@ IMAGE_FAMILY="${IMAGE_FAMILY:-ubuntu-2204-lts}"
 IMAGE_PROJECT="${IMAGE_PROJECT:-ubuntu-os-cloud}"
 IP_NAME="${VM_NAME}-ip"
 FIREWALL_TAG="livekit-sip"
-# Restricts the SIP signaling/RTP firewall rule to these source ranges
-# (comma-separated CIDRs), e.g. Twilio's published SIP signaling IP ranges.
-# Left unset, gcloud defaults to 0.0.0.0/0 (the whole internet) for a rule
-# with no --source-ranges, which combined with infra/livekit/inbound-trunk.json's
-# empty "allowed_addresses" leaves the SIP port open to unauthenticated
-# inbound calls from anyone -- a toll-fraud / cost-abuse risk against the
-# Gemini-backed agent behind it. Set this before running in anything but a
-# throwaway/local test environment.
+# PV-TEL-01 / PV-TEL-02 (2026-12-11): the SIP firewall rules are now
+# fail-closed. Both range lists are REQUIRED (comma-separated IPv4 CIDRs);
+# the script exits if either is unset or contains 0.0.0.0/0. Previously an
+# unset SIP_SOURCE_RANGES created the rule with no --source-ranges, which
+# gcloud treats as 0.0.0.0/0 -- the whole internet could send INVITEs.
+#   SIP_SOURCE_RANGES        provider SIGNALING CIDRs -> tcp:5061 (SIP over TLS)
+#   SIP_MEDIA_SOURCE_RANGES  provider MEDIA CIDRs     -> udp:10000-20000 (SRTP)
+# For Twilio, use the published lists (verify before each deploy):
+#   https://www.twilio.com/docs/sip-trunking/ip-addresses
+# Plaintext SIP (udp/tcp 5060) is no longer opened. Set
+# SIP_ALLOW_PLAINTEXT=1 only for a throwaway test VM.
+# The Terraform stack (main.tf) owns the same rules for the livekit-sip tag;
+# prefer it -- this script is kept for the original Phase 2 single-VM path.
 SIP_SOURCE_RANGES="${SIP_SOURCE_RANGES:-}"
+SIP_MEDIA_SOURCE_RANGES="${SIP_MEDIA_SOURCE_RANGES:-}"
+SIP_ALLOW_PLAINTEXT="${SIP_ALLOW_PLAINTEXT:-0}"
+
+validate_ranges() {
+  local name="$1" value="$2"
+  if [ -z "$value" ]; then
+    echo "ERROR: $name is not set. Refusing to create a SIP firewall rule open to 0.0.0.0/0." >&2
+    exit 1
+  fi
+  local cidr
+  IFS=',' read -r -a cidrs <<<"$value"
+  for cidr in "${cidrs[@]}"; do
+    cidr="${cidr// /}"
+    case "$cidr" in
+      0.0.0.0/0|0.0.0.0|::/0|"")
+        echo "ERROR: $name contains '$cidr' (world-open or empty entry)." >&2
+        exit 1
+        ;;
+    esac
+  done
+}
+validate_ranges SIP_SOURCE_RANGES "$SIP_SOURCE_RANGES"
+validate_ranges SIP_MEDIA_SOURCE_RANGES "$SIP_MEDIA_SOURCE_RANGES"
 
 script_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 
@@ -67,21 +95,36 @@ gcloud compute firewall-rules create "${FIREWALL_TAG}-tls" \
   --description "Caddy TLS termination for LiveKit signaling (PROP-108) -- 80 is ACME HTTP-01 challenge + redirect, 443 is wss://" \
   || echo "  (already exists)"
 
-if [ -z "$SIP_SOURCE_RANGES" ]; then
-  echo "WARNING: SIP_SOURCE_RANGES is not set -- the SIP/RTP firewall rule" >&2
-  echo "  below will allow traffic from 0.0.0.0/0 (any IP on the internet)." >&2
-  echo "  Set SIP_SOURCE_RANGES to Twilio's SIP signaling IP ranges (and set" >&2
-  echo "  infra/livekit/inbound-trunk.json's allowed_addresses too) before" >&2
-  echo "  using this outside a throwaway/local test environment." >&2
+gcloud compute firewall-rules create "${FIREWALL_TAG}-sip-tls" \
+  --project "$GCP_PROJECT_ID" \
+  --allow tcp:5061 \
+  --target-tags "$FIREWALL_TAG" \
+  --source-ranges "$SIP_SOURCE_RANGES" \
+  --description "SIP signaling over TLS from the telephony provider only (PV-TEL-01/02)" \
+  || echo "  (already exists)"
+
+gcloud compute firewall-rules create "${FIREWALL_TAG}-sip-media" \
+  --project "$GCP_PROJECT_ID" \
+  --allow udp:10000-20000 \
+  --target-tags "$FIREWALL_TAG" \
+  --source-ranges "$SIP_MEDIA_SOURCE_RANGES" \
+  --description "SIP (S)RTP media from the telephony provider only (PV-TEL-01/02)" \
+  || echo "  (already exists)"
+
+if [ "$SIP_ALLOW_PLAINTEXT" = "1" ]; then
+  echo "WARNING: SIP_ALLOW_PLAINTEXT=1 -- opening plaintext SIP 5060 (test VMs only)." >&2
+  gcloud compute firewall-rules create "${FIREWALL_TAG}-sip-plaintext" \
+    --project "$GCP_PROJECT_ID" \
+    --allow udp:5060,tcp:5060 \
+    --target-tags "$FIREWALL_TAG" \
+    --source-ranges "$SIP_SOURCE_RANGES" \
+    --description "Plaintext SIP for a throwaway test VM only" \
+    || echo "  (already exists)"
 fi
 
-gcloud compute firewall-rules create "${FIREWALL_TAG}-sip" \
-  --project "$GCP_PROJECT_ID" \
-  --allow udp:5060,udp:10000-20000 \
-  --target-tags "$FIREWALL_TAG" \
-  ${SIP_SOURCE_RANGES:+--source-ranges "$SIP_SOURCE_RANGES"} \
-  --description "SIP signaling + RTP for the Twilio trunk (PROP-101/102)" \
-  || echo "  (already exists)"
+echo "NOTE: a pre-existing '${FIREWALL_TAG}-sip' rule from an older run of this" >&2
+echo "  script may still allow udp:5060 from 0.0.0.0/0. Inspect and delete it:" >&2
+echo "  gcloud compute firewall-rules describe ${FIREWALL_TAG}-sip --project $GCP_PROJECT_ID" >&2
 
 echo "Creating VM ($VM_NAME)..."
 gcloud compute instances create "$VM_NAME" \
@@ -103,7 +146,9 @@ Next steps:
        gcloud compute ssh $VM_NAME --project $GCP_PROJECT_ID --zone $GCP_ZONE
   2. Copy infra/livekit/ onto the VM and run docker compose up -d there
      (see infra/livekit/README.md).
-  3. Set LIVEKIT_SIP_ORIGINATION_URI=sip:$STATIC_IP:5060 in
-     infra/telephony/provisioning/.env and re-run provision_sip_trunk.py
-     (or update the Twilio trunk's Origination URL directly).
+  3. Install a TLS cert for the SIP hostname into infra/livekit/tls/ (see
+     sip-config.yaml.example), then set
+     LIVEKIT_SIP_ORIGINATION_URI="sip:<sip-hostname>:5061;transport=tls" in
+     infra/telephony/provisioning/.env and run
+     provision_sip_trunk.py --harden-trunk <TRUNK_SID> (or create a new trunk).
 EOF

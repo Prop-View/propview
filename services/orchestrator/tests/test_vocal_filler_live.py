@@ -82,6 +82,9 @@ async def main() -> None:
     print("Both participants connected.")
 
     orchestrator = CallOrchestrator(
+        # These scripts measure audio timing; the ~14s PV-DISC-01 opening
+        # (covered by tests/test_disclosure_logged.py) would only delay them.
+        opening_disclosure=False,
         room=agent_room, gemini_session=SilentFakeGemini(), tool_client=SlowFakeToolClient()
     )
     await orchestrator.start()

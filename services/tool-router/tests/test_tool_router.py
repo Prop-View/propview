@@ -14,6 +14,8 @@ sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 os.environ.setdefault("DATABASE_URL", "postgresql://localhost/propview_dev")
 os.environ.setdefault("INTERNAL_SERVICE_TOKEN", "test-internal-token")
 
+import _call_token_helper as call_tokens  # noqa: E402  (installs CALL_TOKEN_PUBLIC_KEY)
+
 import asyncpg
 import pytest
 from fastapi.testclient import TestClient
@@ -75,13 +77,8 @@ def client():
 def call_tool(client, name, args, tenant_id=TEST_TENANT, caller_phone_number=None, lead_id=None):
     return client.post(
         "/tools/call",
-        json={
-            "name": name,
-            "args": args,
-            "tenant_id": tenant_id,
-            "caller_phone_number": caller_phone_number,
-            "lead_id": lead_id,
-        },
+        json={"name": name, "args": args},
+        headers=call_tokens.headers(tenant_id, caller_phone_number, lead_id),
     )
 
 
@@ -205,7 +202,7 @@ def test_search_properties_isolated_by_rls_not_just_app_filter(client):
 
 
 def test_unknown_tool_returns_404(client):
-    resp = client.post("/tools/call", json={"name": "not_a_real_tool", "args": {}})
+    resp = call_tool(client, "not_a_real_tool", {})
     assert resp.status_code == 404
 
 
@@ -220,6 +217,9 @@ def test_tools_schema_lists_all_tools(client):
         "book_site_visit",
         "reschedule_appointment",
         "cancel_appointment",
+        # PV-CALLER-01 step-up verification
+        "send_verification_code",
+        "confirm_verification_code",
     }
 
 
@@ -395,9 +395,11 @@ def test_search_knowledge_base_semantic_match(client):
 
     resp = call_tool(client, "search_knowledge_base", {"query": "How much are the monthly homeowners association dues?"})
     assert resp.status_code == 200
+    # PV-AI-02 (2026-12-11): an envelope flagged untrusted, not a bare list.
     result = resp.json()["result"]
-    assert len(result) > 0
-    assert "HOA fee" in result[0]["content"]
+    assert result["untrusted_content"] is True
+    assert result["result_count"] > 0
+    assert "HOA fee" in result["results"][0]["content"]
 
 
 def test_search_properties_carries_the_locality_note(client):

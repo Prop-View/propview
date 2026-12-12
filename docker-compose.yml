@@ -1,5 +1,13 @@
 name: propview
 
+# LOCAL DEVELOPMENT ONLY. The ${VAR:-default} credentials below are
+# deliberately weak dev defaults; every published port is bound to
+# 127.0.0.1 (PV-INFRA-02 / PV-SEC-01) so they are reachable only from this
+# machine, never from the LAN. Production secrets come from Secret Manager
+# (infra/gcp); tests/security/test_no_default_secrets.py keeps these
+# defaults out of production config and fails if a port loses its
+# 127.0.0.1 binding.
+
 x-app-environment: &app-environment
   DATABASE_URL: postgresql://propview_app:devpassword@postgres:5432/propview_dev
   REDIS_URL: redis://redis:6379/0
@@ -12,7 +20,7 @@ services:
       POSTGRES_USER: postgres
       POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-local-postgres-password}
     ports:
-      - "5432:5432"
+      - "127.0.0.1:5432:5432"
     volumes:
       - postgres_data:/var/lib/postgresql/data
     healthcheck:
@@ -25,7 +33,7 @@ services:
   redis:
     image: redis:7.4.2-alpine
     ports:
-      - "6379:6379"
+      - "127.0.0.1:6379:6379"
     healthcheck:
       test: ["CMD", "redis-cli", "ping"]
       interval: 5s
@@ -48,9 +56,9 @@ services:
     image: livekit/livekit-server:v1.8.4
     command: ["--dev", "--bind", "0.0.0.0"]
     ports:
-      - "7880:7880"
-      - "7881:7881"
-      - "7882:7882/udp"
+      - "127.0.0.1:7880:7880"
+      - "127.0.0.1:7881:7881"
+      - "127.0.0.1:7882:7882/udp"
     restart: unless-stopped
 
   tool-router:
@@ -60,8 +68,11 @@ services:
     environment:
       <<: *app-environment
       INTERNAL_SERVICE_TOKEN: ${INTERNAL_SERVICE_TOKEN:-local-service-token}
+      # PV-AUTH-04: no default on purpose. Unset = every tool call fails
+      # closed (500). Generate with scripts/generate_call_token_keypair.py.
+      CALL_TOKEN_PUBLIC_KEY: ${CALL_TOKEN_PUBLIC_KEY:-}
     ports:
-      - "8000:8000"
+      - "127.0.0.1:8000:8000"
     depends_on:
       migrate:
         condition: service_completed_successfully
@@ -85,7 +96,7 @@ services:
       ENCRYPTION_KEY_PREVIOUS: ${ENCRYPTION_KEY_PREVIOUS:-}
       CORS_ORIGINS: http://localhost:8080
     ports:
-      - "8001:8001"
+      - "127.0.0.1:8001:8001"
     depends_on:
       migrate:
         condition: service_completed_successfully
@@ -109,11 +120,19 @@ services:
       LIVEKIT_API_SECRET: secret
       TOOL_ROUTER_URL: http://tool-router:8000
       INTERNAL_SERVICE_TOKEN: ${INTERNAL_SERVICE_TOKEN:-local-service-token}
+      CALL_TOKEN_PRIVATE_KEY: ${CALL_TOKEN_PRIVATE_KEY:-}
       GEMINI_API_KEY: ${GEMINI_API_KEY:-}
       GEMINI_SESSION_MODE: ${GEMINI_SESSION_MODE:-live}
       ENVIRONMENT: ${ENVIRONMENT:-local}
       ENABLE_PREDICTIVE_BARGE_IN: ${ENABLE_PREDICTIVE_BARGE_IN:-true}
       METRICS_PORT: "9090"
+      # PV-AUTH-07: the worker binds metrics/drain to 127.0.0.1 by default.
+      # Inside this compose network Prometheus scrapes worker:9090, so bind
+      # all container interfaces here; 9090 is `expose`d only (never
+      # published to the host). POST /drain from off-container still needs
+      # DRAIN_TOKEN (unset here = loopback-only drain).
+      METRICS_BIND_HOST: "0.0.0.0"
+      DRAIN_TOKEN: ${DRAIN_TOKEN:-}
     expose:
       - "9090"
     depends_on:
@@ -144,7 +163,7 @@ services:
       args:
         VITE_API_URL: http://localhost:8001
     ports:
-      - "8080:8080"
+      - "127.0.0.1:8080:8080"
     depends_on:
       admin-api:
         condition: service_healthy
@@ -188,7 +207,7 @@ services:
       - ./infra/observability/alerts.yml:/etc/prometheus/alerts.yml:ro
       - prometheus_data:/prometheus
     ports:
-      - "9091:9090"
+      - "127.0.0.1:9091:9090"
     restart: unless-stopped
 
   grafana:
@@ -203,7 +222,7 @@ services:
       - ./infra/observability/grafana/dashboards:/var/lib/grafana/dashboards:ro
       - grafana_data:/var/lib/grafana
     ports:
-      - "3000:3000"
+      - "127.0.0.1:3000:3000"
     depends_on:
       - prometheus
     restart: unless-stopped

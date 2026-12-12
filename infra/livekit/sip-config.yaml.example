@@ -9,8 +9,24 @@ ws_url: ws://localhost:7880          # livekit-server address (same host, networ
 sip_port: 5060
 rtp_port: 10000-20000
 
-# Set to the VM's public IP. Twilio's Origination URL (PROP-101's
-# LIVEKIT_SIP_ORIGINATION_URI) must point at sip:<this_ip>:5060.
+# PV-TEL-02: SIP over TLS for the Twilio -> LiveKit leg. Twilio's origination
+# URI (PROP-101's LIVEKIT_SIP_ORIGINATION_URI) must be
+#   sip:<sip-hostname>:5061;transport=tls
+# and the Twilio trunk must have Secure Trunking on (SRTP). The certificate
+# must chain to a public CA and match <sip-hostname>; mount it read-only via
+# ./tls (see docker-compose.yml). The firewall (infra/gcp/main.tf
+# google_compute_firewall.sip_signaling_tls) opens only 5061/tcp, and only to
+# the provider's signaling CIDRs; plaintext 5060 is closed by default.
+# Field names verified against livekit/sip config.TLSConfig (2026-12-11);
+# confirm against the pinned livekit/sip image before deploying.
+tls:
+  port: 5061
+  certs:
+    - cert_file: /etc/livekit-sip/tls/fullchain.pem
+      key_file: /etc/livekit-sip/tls/privkey.pem
+  min_version: tls1.2
+
+# Set to the VM's public IP.
 use_external_ip: true
 
 logging:

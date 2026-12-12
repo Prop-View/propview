@@ -140,6 +140,19 @@ Tested against mocks otherwise:
   slot the mocked calendar reports as busy gets rejected by the
   re-check-under-lock. 5/5 passing.
 
+## Outbound SMS policy (PV-CONS-01, 2026-12-11) -- NEEDS LEGAL REVIEW
+
+`sms_policy.py` decides whether an SMS may be sent. It covers a quiet-hours
+window (08:00-21:00 local, using the tenant's time zone for the recipient's),
+`marketing_sms_allowed` (latest marketing consent row must be
+`granted=true`) and `transactional_sms_allowed` (blocked only when the
+latest marketing row is `granted=false`). Used by
+`../follow-up-manager/followup_scan.py` and
+`../tool-router/tools/book_site_visit.py`. Covered by
+`../follow-up-manager/tests/test_sms_consent_gate.py` against real Postgres.
+`sms_dispatch.py` itself is unchanged. Verification-code texts are sent
+in-call and are not gated.
+
 ## Testing
 
 ```bash

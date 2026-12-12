@@ -27,7 +27,9 @@ from dotenv import load_dotenv
 load_dotenv()  # real gap found 2026-09-09: this was never called here --
 # see services/tool-router/main.py's identical fix for the full story.
 
+from startup_guard import enforce_production_config
 from fastapi import Depends, FastAPI, File, Form, HTTPException, Query, UploadFile  # noqa: E402
+from fastapi.exceptions import RequestValidationError  # noqa: E402
 from fastapi.middleware.cors import CORSMiddleware  # noqa: E402
 from fastapi.responses import JSONResponse, StreamingResponse  # noqa: E402
 from pydantic import BaseModel, Field, ValidationError, field_validator  # noqa: E402
@@ -42,14 +44,28 @@ from auth import (  # noqa: E402
     hash_key,
     require_machine_api_key,
     require_owner_or_machine,
+    require_owner_recent_reauth_or_machine,
     require_platform_token,
     require_tenant_auth,
 )
 from calendar_oauth import router as calendar_oauth_router  # noqa: E402
 from crypto import decrypt, encrypt  # noqa: E402
-from db import close_pool, get_pool, tenant_connection  # noqa: E402
+from db import close_pool, get_pool, platform_connection, tenant_connection  # noqa: E402
+from http_hardening import (  # noqa: E402
+    BodySizeLimitMiddleware,
+    SecurityHeadersMiddleware,
+    scrub_validation_errors,
+    validation_error_handler,
+)
 from knowledge_upload import ingest_document  # noqa: E402
+from dsar import router as dsar_router  # noqa: E402
+from kill_switch import router as kill_switch_router  # noqa: E402
+from mfa import router as mfa_router  # noqa: E402
+from twilio_webhooks import router as twilio_webhooks_router  # noqa: E402
 from locality_notes import validate_locality_note  # noqa: E402
+from pii import mask_text  # noqa: E402
+from prompt_inputs import validate_agency_name, validate_greeting  # noqa: E402
+from transfer_destination import validate_transfer_destination  # noqa: E402
 
 # Mirrors scheduling/calendar_client.py's WEEKDAY_KEYS. Deliberately
 # duplicated rather than imported: reaching calendar_client would pull
@@ -136,7 +152,13 @@ class CalendarCredentialsRequest(BaseModel):
 
 
 class BrandingRequest(BaseModel):
-    agency_name: str
+    agency_name: str = Field(max_length=200)
+
+    @field_validator("agency_name")
+    @classmethod
+    def validate_agency_name(cls, value: str) -> str:
+        # PV-AI-01: inserted into the system prompt -- validated at write time.
+        return validate_agency_name(value)
 
 
 class TenantRegistryRequest(BaseModel):
@@ -170,6 +192,18 @@ class TenantOperationalSettingsRequest(BaseModel):
     voice_name: str | None = Field(default=None, min_length=1, max_length=80)
     greeting: str | None = Field(default=None, min_length=1, max_length=500)
 
+    @field_validator("greeting")
+    @classmethod
+    def validate_greeting_text(cls, value: str | None) -> str | None:
+        # PV-AI-01: the greeting is inserted into the system prompt.
+        return validate_greeting(value) if value is not None else None
+
+    @field_validator("broker_transfer_number")
+    @classmethod
+    def validate_broker_transfer_number(cls, value: str | None) -> str | None:
+        # PV-TEL-04: the platform pays for whatever number is dialled here.
+        return validate_transfer_destination(value) if value is not None else None
+
     @field_validator("time_zone")
     @classmethod
     def validate_time_zone(cls, value: str | None) -> str | None:
@@ -184,8 +218,9 @@ class TenantOperationalSettingsRequest(BaseModel):
         try:
             ZoneInfo(value)
         except (ZoneInfoNotFoundError, ValueError) as exc:
+            # PV-APPSEC-02: no input echo in validation errors.
             raise ValueError(
-                f"{value!r} is not a known IANA time zone (e.g. 'America/Chicago')"
+                "time_zone is not a known IANA time zone (e.g. 'America/Chicago')"
             ) from exc
         return value
 
@@ -254,6 +289,7 @@ class TenantDataDeletionConfirmation(BaseModel):
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
+    enforce_production_config()  # PV-SEC-01 / PV-CRYPTO-01: fail closed before serving
     await get_pool()
     yield
     await close_pool()
@@ -265,6 +301,23 @@ app.include_router(accounts_router)
 app.include_router(billing_router)
 app.include_router(calendar_oauth_router)
 app.include_router(webhooks_router)
+app.include_router(mfa_router)
+app.include_router(kill_switch_router)
+app.include_router(dsar_router)
+app.include_router(twilio_webhooks_router)
+
+
+
+def _install_proxy_headers(target: FastAPI, trusted_proxies: str) -> None:
+    """PV-AUTH-01: honour X-Forwarded-For/-Proto only from the listed proxy
+    addresses (comma-separated IPs/CIDRs, or "*" where nothing but the
+    proxy can reach the container, e.g. Cloud Run). Uses uvicorn's own
+    ProxyHeadersMiddleware; rate_limit.client_ip() then reads the rewritten
+    request.client. Unset = forwarded headers are ignored in-app."""
+    from uvicorn.middleware.proxy_headers import ProxyHeadersMiddleware
+
+    target.add_middleware(ProxyHeadersMiddleware, trusted_hosts=trusted_proxies)
+
 
 app.add_middleware(
     CORSMiddleware,
@@ -273,6 +326,14 @@ app.add_middleware(
     allow_methods=["*"],
     allow_headers=["*"],
 )
+# PV-APPSEC-02 / PV-APPSEC-01: body-size limit inside, headers outside it
+# (so a 413 still carries the security headers).
+app.add_middleware(BodySizeLimitMiddleware)
+app.add_middleware(SecurityHeadersMiddleware)
+app.add_exception_handler(RequestValidationError, validation_error_handler)
+if os.environ.get("TRUSTED_PROXY_IPS", "").strip():
+    # Added last = outermost, so every inner layer sees the real client.
+    _install_proxy_headers(app, os.environ["TRUSTED_PROXY_IPS"].strip())
 
 
 @app.post(
@@ -291,8 +352,7 @@ async def provision_tenant(tenant_id: str):
     the old key). Gated by the platform operator token, not a tenant key,
     since no tenant key exists yet for a brand-new tenant."""
     api_key = generate_api_key()
-    pool = await get_pool()
-    async with pool.acquire() as conn:
+    async with platform_connection() as conn:
         await conn.execute("SELECT public.platform_ensure_tenant($1)", tenant_id)
 
     async with tenant_connection(tenant_id) as conn:
@@ -337,8 +397,7 @@ async def list_platform_tenants():
     ],
 )
 async def upsert_platform_tenant(request: TenantRegistryRequest):
-    pool = await get_pool()
-    async with pool.acquire() as conn:
+    async with platform_connection() as conn:
         await conn.execute(
             "SELECT public.platform_upsert_tenant($1, $2, $3, $4)",
             request.slug,
@@ -376,8 +435,7 @@ async def list_platform_phone_numbers():
     ],
 )
 async def set_platform_phone_number(request: TenantPhoneNumberRequest):
-    pool = await get_pool()
-    async with pool.acquire() as conn:
+    async with platform_connection() as conn:
         try:
             await conn.execute(
                 "SELECT public.platform_set_tenant_phone_number($1, $2)",
@@ -397,8 +455,7 @@ async def set_platform_phone_number(request: TenantPhoneNumberRequest):
     ],
 )
 async def remove_platform_phone_number(request: TenantPhoneNumberRemovalRequest):
-    pool = await get_pool()
-    async with pool.acquire() as conn:
+    async with platform_connection() as conn:
         removed = await conn.fetchval(
             "SELECT public.platform_remove_tenant_phone_number($1)",
             request.phone_number,
@@ -519,7 +576,7 @@ async def upload_listings_csv(
         except ValidationError as exc:
             raise HTTPException(
                 status_code=422,
-                detail={"row": row_number, "errors": exc.errors()},
+                detail={"row": row_number, "errors": scrub_validation_errors(exc.errors())},
             ) from exc
         if len(listings) > 500:
             raise HTTPException(status_code=413, detail="CSV may contain at most 500 listings")
@@ -571,6 +628,9 @@ async def update_lead(
     updates = request.model_dump(exclude_unset=True)
     if not updates:
         raise HTTPException(status_code=400, detail="At least one lead field must be provided")
+    if updates.get("notes"):
+        # PV-PRIV-02: staff notes are masked like call transcripts.
+        updates["notes"] = mask_text(updates["notes"])
     columns = list(updates)
     assignments = ", ".join(f"{column} = ${index + 3}" for index, column in enumerate(columns))
     values = [tenant_id, lead_id, *(updates[column] for column in columns)]
@@ -1414,9 +1474,23 @@ TENANT_EXPORT_QUERIES = {
 
 @app.get(
     "/admin/tenants/{tenant_id}/privacy/export",
-    dependencies=[Depends(require_owner_or_machine), Depends(rate_limited(DASHBOARD_LIMIT, budget="privacy-export"))],
+    dependencies=[
+        Depends(require_owner_recent_reauth_or_machine),
+        Depends(rate_limited(DASHBOARD_LIMIT, budget="privacy-export")),
+    ],
 )
-async def export_tenant_data(tenant_id: str):
+async def export_tenant_data(
+    tenant_id: str,
+    principal: AuthPrincipal = Depends(require_owner_recent_reauth_or_machine),
+):
+    # PV-LOG-01: exports are audited (who, how authenticated), before the
+    # stream starts so an aborted download is still on record.
+    async with tenant_connection(tenant_id) as conn:
+        await write_audit(
+            conn, tenant_id, "tenant.data_exported", principal.user_id,
+            "tenant", tenant_id, {"auth_type": principal.auth_type},
+        )
+
     async def stream_export():
         exported_at = datetime.now(timezone.utc).isoformat()
         yield (
@@ -1458,19 +1532,21 @@ TENANT_DATA_DELETE_TABLES = (
     "tenant_webhooks",
     "account_tokens",
     "account_sessions",
+    "account_mfa_recovery_codes",
     "account_users",
-    "audit_log",
     "follow_ups",
     "appointments",
     "call_analytics",
     "tool_invocations",
     "conversation_turns",
+    "compliance_events",
     "consent_records",
     "interactions",
     "leads",
     "contacts",
     "tenant_data_retention",
     "knowledge_base_chunks",
+    "localities",
     "properties",
     "projects",
     "usage_events",
@@ -1482,11 +1558,15 @@ TENANT_DATA_DELETE_TABLES = (
 
 @app.delete(
     "/admin/tenants/{tenant_id}/privacy/data",
-    dependencies=[Depends(require_owner_or_machine), Depends(rate_limited(DASHBOARD_LIMIT, budget="privacy-delete"))],
+    dependencies=[
+        Depends(require_owner_recent_reauth_or_machine),
+        Depends(rate_limited(DASHBOARD_LIMIT, budget="privacy-delete")),
+    ],
 )
 async def delete_tenant_data(
     tenant_id: str,
     confirmation: TenantDataDeletionConfirmation,
+    principal: AuthPrincipal = Depends(require_owner_recent_reauth_or_machine),
 ):
     if confirmation.confirm_tenant_id != tenant_id:
         raise HTTPException(
@@ -1508,38 +1588,21 @@ async def delete_tenant_data(
             )
 
         # A tenant whose data has been erased must no longer receive calls.
-        registry_rows = await conn.fetch(
-            "SELECT slug, name, plan FROM public.platform_list_tenants() WHERE slug = $1",
-            tenant_id,
+        # PV-AUTH-06: suspends only the RLS-scoped tenant (migration 021);
+        # propview_app can no longer call the operator registry writers.
+        counts["phone_numbers_unassigned"] = await conn.fetchval(
+            "SELECT public.platform_suspend_current_tenant()"
         )
-        for row in registry_rows:
-            await conn.execute(
-                "SELECT public.platform_upsert_tenant($1, $2, 'suspended', $3)",
-                row["slug"],
-                row["name"],
-                row["plan"],
-            )
-        phone_numbers = await conn.fetch(
-            """
-            SELECT phone_number
-            FROM public.platform_list_tenant_phone_numbers()
-            WHERE tenant_id = $1
-            """,
-            tenant_id,
-        )
-        for row in phone_numbers:
-            await conn.execute(
-                "SELECT public.platform_remove_tenant_phone_number($1)",
-                row["phone_number"],
-            )
-        counts["phone_numbers_unassigned"] = len(phone_numbers)
 
+        # PV-LOG-01: audit_log is deliberately NOT in TENANT_DATA_DELETE_TABLES
+        # -- it is append-only for propview_app and survives tenant deletion.
+        # Audit metadata holds ids and field names only, never contact PII.
         await write_audit(
             conn,
             tenant_id,
             "tenant.data_deleted",
-            actor_user_id=None,
-            metadata={"deleted_counts": counts},
+            actor_user_id=principal.user_id,
+            metadata={"deleted_counts": counts, "auth_type": principal.auth_type},
         )
 
     return {"tenant_id": tenant_id, "deleted_counts": counts, "tenant_suspended": True}

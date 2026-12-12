@@ -13,31 +13,37 @@ from datetime import timedelta
 from pathlib import Path
 
 import asyncpg
-from pydantic import BaseModel
+from pydantic import BaseModel, ConfigDict, Field
 
 from redis_client import get_redis_client
 from tools._calendar_context import get_calendar_client
-from tools._lead_context import ensure_contact_and_lead
+from tools._lead_context import ensure_contact_and_lead, require_visible_property
+from tools._pii_masking import mask_non_name_pii
 from tools._tenant_settings import get_tenant_operational_settings
 
 sys.path.append(str(Path(__file__).resolve().parent.parent.parent / "scheduling"))  # append, not insert(0) -- see _calendar_context.py
 from calendar_client import TimeSlot, parse_iso_datetime  # noqa: E402
 from redis_lock import SlotLock, slot_lock_key  # noqa: E402
 from sms_dispatch import SmsDispatchError, build_appointment_confirmation, send_sms  # noqa: E402
+from sms_policy import transactional_sms_allowed  # noqa: E402
 from usage_metering import record_usage_event  # noqa: E402
 
 
 class BookSiteVisitArgs(BaseModel):
-    property_id: int | None = None
-    slot_start: str  # ISO 8601 -- must match a start returned by check_calendar_slots
-    slot_end: str
-    agent_name: str | None = None
+    model_config = ConfigDict(extra="forbid")  # PV-AI-05
+
+    property_id: int | None = Field(None, ge=1, le=2**63 - 1)
+    # ISO 8601 -- must match a start returned by check_calendar_slots
+    slot_start: str = Field(..., min_length=10, max_length=40)
+    slot_end: str = Field(..., min_length=10, max_length=40)
+    agent_name: str | None = Field(None, max_length=100)
 
 
 async def book_site_visit(
     connection: asyncpg.Connection,
     args: BookSiteVisitArgs,
-    tenant_id: str = "default",
+    *,
+    tenant_id: str,
     caller_phone_number: str | None = None,
     lead_id: int | None = None,
 ) -> dict:
@@ -48,7 +54,8 @@ async def book_site_visit(
     if not caller_phone_number:
         raise ValueError("caller_phone_number is required to book a site visit")
 
-    _, lead_id = await ensure_contact_and_lead(connection, tenant_id, caller_phone_number, lead_id)
+    await require_visible_property(connection, tenant_id, args.property_id)
+    contact_id, lead_id = await ensure_contact_and_lead(connection, tenant_id, caller_phone_number, lead_id)
 
     client = await get_calendar_client(connection, tenant_id)
     settings = await get_tenant_operational_settings(connection, tenant_id)
@@ -98,7 +105,7 @@ async def book_site_visit(
             lead_id,
             args.property_id,
             slot.start,
-            args.agent_name,
+            mask_non_name_pii(args.agent_name),  # PV-PRIV-02
             # Stored, not just returned (migration 020): without it there
             # is no way back from this row to the agent's diary, so
             # cancelling or moving the visit can only ever be half done.
@@ -109,7 +116,13 @@ async def book_site_visit(
     # released -- a slow/failed SMS provider should never hold the slot
     # lock open and block other bookings.
     confirmation_sent = False
+    # PV-CONS-01: a confirmation is transactional and is sent without a
+    # consent row, but never to a contact who has opted out (latest
+    # marketing consent row granted=false). See ../../scheduling/sms_policy.py.
+    opted_out = not await transactional_sms_allowed(connection, tenant_id, contact_id)
     try:
+        if opted_out:
+            raise SmsDispatchError("contact has opted out of SMS")
         address = f"property #{args.property_id}" if args.property_id else "the property"
         # No-leading-zero day/hour (%-d/%-I) are a glibc strftime extension --
         # they raise ValueError("Invalid format string") on Windows, which
@@ -142,4 +155,5 @@ async def book_site_visit(
         "calendar_event_id": event_id,
         "scheduled_at": slot.start.isoformat(),
         "confirmation_sms_sent": confirmation_sent,
+        **({"confirmation_sms_suppressed": "opted_out"} if opted_out else {}),
     }

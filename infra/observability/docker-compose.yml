@@ -11,7 +11,7 @@ services:
       - ./prometheus.yml:/etc/prometheus/prometheus.yml:ro
       - ./alerts.yml:/etc/prometheus/alerts.yml:ro
     ports:
-      - "9091:9090" # host 9090 is already the orchestrator's own /metrics port
+      - "127.0.0.1:9091:9090" # PV-INFRA-02: loopback only; host 9090 is already the orchestrator's own /metrics port
     extra_hosts:
       - "host.docker.internal:host-gateway"
 
@@ -28,4 +28,4 @@ services:
       - ./grafana/provisioning:/etc/grafana/provisioning:ro
       - ./grafana/dashboards:/var/lib/grafana/dashboards:ro
     ports:
-      - "3000:3000"
+      - "127.0.0.1:3000:3000" # PV-INFRA-02 / PV-LOG-02: loopback only

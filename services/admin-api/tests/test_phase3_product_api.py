@@ -35,6 +35,7 @@ import event_dispatcher
 import webhooks
 from db import tenant_connection
 from main import app
+from conftest import purge_test_audit_rows
 
 
 def _tenant_id() -> str:
@@ -42,10 +43,10 @@ def _tenant_id() -> str:
 
 
 async def _cleanup_tenant(tenant_id: str) -> None:
+    await purge_test_audit_rows(tenant_id)
     async with tenant_connection(tenant_id) as conn:
         await conn.execute("DELETE FROM billing_webhook_events WHERE tenant_id = $1", tenant_id)
         await conn.execute("DELETE FROM billing_subscriptions WHERE tenant_id = $1", tenant_id)
-        await conn.execute("DELETE FROM audit_log WHERE tenant_id = $1", tenant_id)
         await conn.execute("DELETE FROM email_outbox WHERE tenant_id = $1", tenant_id)
         await conn.execute("DELETE FROM tenant_webhooks WHERE tenant_id = $1", tenant_id)
         await conn.execute("DELETE FROM localities WHERE tenant_id = $1", tenant_id)
@@ -424,8 +425,14 @@ def test_webhook_signing_delivery_log_and_retry(api, monkeypatch):
     client, tenants = api
     tenant_id, owner_token, _ = _signup_and_login(client, tenants, monkeypatch)
     client.headers["Authorization"] = f"Bearer {owner_token}"
+    import ipaddress
+
     monkeypatch.setattr(webhooks, "validate_webhook_url", lambda value: value)
-    monkeypatch.setattr(event_dispatcher, "validate_webhook_url", lambda value: value)
+    # Delivery pins the connection to the validated address (PV-APPSEC-03);
+    # resolve to a documentation-range public IP instead of real DNS.
+    monkeypatch.setattr(
+        event_dispatcher, "resolve_webhook_addresses", lambda value: [ipaddress.ip_address("93.184.215.14")]
+    )
 
     create = client.post(
         f"/admin/tenants/{tenant_id}/webhooks",
@@ -518,8 +525,9 @@ def test_webhook_signing_delivery_log_and_retry(api, monkeypatch):
             self.statuses = [503, 204]
             self.headers = []
 
-        async def post(self, _url, content, headers):
+        async def post(self, _url, content, headers, extensions=None):
             self.headers.append(headers)
+            self.urls = getattr(self, "urls", []) + [(_url, extensions)]
             assert content
             return type("Response", (), {"status_code": self.statuses.pop(0)})()
 
@@ -548,6 +556,9 @@ def test_webhook_signing_delivery_log_and_retry(api, monkeypatch):
     )
     assert second["webhook_attempts"] == 1
     assert fake_client.headers[0]["X-Propview-Signature"].startswith("sha256=")
+    assert fake_client.headers[0]["X-Propview-Webhook-Signature"].startswith("t=")
+    assert fake_client.headers[0]["Host"] == "hooks.example.com"
+    assert fake_client.urls[0] == ("https://93.184.215.14/propview", {"sni_hostname": "hooks.example.com"})
 
     async def delivered_state() -> tuple[str, int]:
         async with tenant_connection(tenant_id) as conn:
@@ -747,7 +758,7 @@ def test_broker_transfer_number_cannot_be_an_inbound_agent_number(api, monkeypat
     client.headers["Authorization"] = f"Bearer {owner_token}"
 
     platform_headers = {"Authorization": f"Bearer {os.environ['PLATFORM_OPERATOR_TOKEN']}"}
-    inbound_number = f"+1512{uuid.uuid4().int % 10_000_000:07d}"
+    inbound_number = f"+1512{2 + uuid.uuid4().int % 7}5{uuid.uuid4().int % 100_000:05d}"
     mapped = client.put(
         "/admin/platform/phone-numbers",
         json={"tenant_id": tenant_id, "phone_number": inbound_number},
@@ -765,7 +776,7 @@ def test_broker_transfer_number_cannot_be_an_inbound_agent_number(api, monkeypat
 
         # A different line is still accepted, and the rejection above must not
         # have written a partial row.
-        separate_line = f"+1737{uuid.uuid4().int % 10_000_000:07d}"
+        separate_line = f"+1737{2 + uuid.uuid4().int % 7}5{uuid.uuid4().int % 100_000:05d}"
         accepted = client.put(
             f"/admin/tenants/{tenant_id}/settings",
             json={"broker_transfer_number": separate_line},

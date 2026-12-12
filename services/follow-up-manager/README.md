@@ -65,6 +65,31 @@ The script remains a one-shot scheduler entrypoint:
 `python followup_scan.py`. An external scheduler can invoke it
 periodically; this repository does not deploy or configure that scheduler.
 
+## Consent gate and quiet hours (PV-CONS-01, 2026-12-11) -- NEEDS LEGAL REVIEW
+
+Policy lives in `../scheduling/sms_policy.py`; read its docstring first.
+
+- **Behaviour change: nurture SMS now needs recorded marketing consent.** A
+  nurture text is sent only if the contact's latest `consent_records` row
+  with `purpose='marketing'` is `granted=true`. If there is no row, nothing
+  is sent. Nothing in the call flow records marketing consent yet, so **the
+  nurture pass currently sends nothing to anyone**. This is deliberate (TCPA)
+  but needs sign-off.
+- **No-show re-contact is treated as transactional.** It is sent without a
+  consent row and blocked only when the latest marketing row is
+  `granted=false`, which is how an opt-out (STOP) is recorded. The schema
+  can't distinguish "declined marketing" from "STOP everything", so a
+  declined-marketing contact also gets no no-show text. Whether a re-contact
+  counts as transactional is itself a legal question.
+- **Quiet hours.** Texts go out only between 08:00 and 21:00 in the
+  recipient's local time. Contacts carry no time zone, so the tenant's
+  `time_zone` (via `get_tenant_call_settings`) stands in, falling back to
+  `BUSINESS_TIME_ZONE`/UTC. An out-of-window text is **deferred, not
+  dropped**: no ledger row is written, so the next in-hours run sends it.
+  The no-show status flip still happens every run.
+- Not here: the STOP/HELP inbound webhook that writes opt-out rows (Admin
+  API side) and DNC list checks.
+
 ## Testing
 
 ```bash
@@ -87,6 +112,12 @@ nurture applies to).
 **Verified 2026-10-18**: all tests passing against real Postgres with
 Twilio mocked (no real Twilio credentials available — the account exists
 but isn't funded; see `CLAUDE.md`'s Phase 3 notes).
+
+Verified 2026-12-11 against real Postgres (RLS on `consent_records`):
+28/28 passing (11 before). New: `test_sms_consent_gate.py` (17). The
+existing tests now pin the quiet-hours clock to local noon and seed a
+granted marketing-consent row by default, so each one still tests the
+condition it is named for.
 
 ## Definition of Done
 

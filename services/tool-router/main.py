@@ -20,15 +20,18 @@ load_dotenv()  # real gap found 2026-09-09: this was never called, so a
 # GEMINI_API_KEY at call time but tools.book_site_visit's own module-level
 # code (sys.path wiring) still runs at import time regardless.
 
+from startup_guard import enforce_production_config
 from fastapi import Depends, FastAPI, HTTPException  # noqa: E402
 from fastapi.responses import JSONResponse  # noqa: E402
-from pydantic import BaseModel, ValidationError  # noqa: E402
+from pydantic import BaseModel, ConfigDict, ValidationError  # noqa: E402
 from redis.exceptions import RedisError  # noqa: E402
 
 from auth import require_internal_token  # noqa: E402
+from call_token import CallContext, require_call_context  # noqa: E402
 from db import close_pool, get_pool, tenant_connection  # noqa: E402
 from rate_limit import enforce_rate_limit  # noqa: E402
 from redis_client import close_redis_client, get_redis_client  # noqa: E402
+import tool_budget  # noqa: E402
 from tools.book_site_visit import BookSiteVisitArgs, book_site_visit  # noqa: E402
 from tools.cancel_appointment import CancelAppointmentArgs, cancel_appointment  # noqa: E402
 from tools.check_calendar_slots import CheckCalendarSlotsArgs, check_calendar_slots  # noqa: E402
@@ -40,6 +43,12 @@ from tools.get_property_details import GetPropertyDetailsArgs, get_property_deta
 from tools.search_knowledge_base import SearchKnowledgeBaseArgs, search_knowledge_base  # noqa: E402
 from tools.search_properties import SearchPropertiesArgs, search_properties  # noqa: E402
 from tools.update_lead_qualification import UpdateLeadQualificationArgs, update_lead_qualification  # noqa: E402
+from tools.verify_caller import (  # noqa: E402
+    ConfirmVerificationCodeArgs,
+    SendVerificationCodeArgs,
+    confirm_verification_code,
+    send_verification_code,
+)
 
 TOOLS: dict[str, tuple[type[BaseModel], Any]] = {
     "search_properties": (SearchPropertiesArgs, search_properties),
@@ -50,6 +59,8 @@ TOOLS: dict[str, tuple[type[BaseModel], Any]] = {
     "book_site_visit": (BookSiteVisitArgs, book_site_visit),
     "reschedule_appointment": (RescheduleAppointmentArgs, reschedule_appointment),
     "cancel_appointment": (CancelAppointmentArgs, cancel_appointment),
+    "send_verification_code": (SendVerificationCodeArgs, send_verification_code),
+    "confirm_verification_code": (ConfirmVerificationCodeArgs, confirm_verification_code),
 }
 
 # Tools needing call-scoped context beyond tenant_id (who's calling, which
@@ -65,11 +76,23 @@ CONTEXT_ARG_TOOLS = {
     "book_site_visit",
     "reschedule_appointment",
     "cancel_appointment",
+    "send_verification_code",
+    "confirm_verification_code",
+}
+
+# PV-CALLER-01: tools whose authorisation is scoped to *this call* (caller
+# step-up verification state is keyed by the signed token's call_id).
+CALL_SCOPED_TOOLS = {
+    "reschedule_appointment",
+    "cancel_appointment",
+    "send_verification_code",
+    "confirm_verification_code",
 }
 
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
+    enforce_production_config()  # PV-SEC-01 / PV-CRYPTO-01: fail closed before serving
     await get_pool()
     yield
     await close_pool()
@@ -80,21 +103,29 @@ app = FastAPI(title="Propview Tool Router", lifespan=lifespan)
 
 
 class ToolCallRequest(BaseModel):
+    """Only what the model chose: which tool, with which args.
+
+    tenant_id / caller_phone_number / lead_id used to live here, trusted
+    as sent, with tenant_id defaulting to "default". They now come only
+    from the verified call token (call_token.py, PV-AUTH-04). extra="forbid"
+    makes an old-style client that still sends them fail loudly with a 422
+    instead of having its values silently ignored.
+    """
+
+    model_config = ConfigDict(extra="forbid")
+
     name: str
     args: dict[str, Any] = {}
-    tenant_id: str = "default"
-    caller_phone_number: str | None = None
-    lead_id: int | None = None
 
 
 @app.post("/tools/call", dependencies=[Depends(require_internal_token)])
-async def call_tool(request: ToolCallRequest):
+async def call_tool(request: ToolCallRequest, context: CallContext = Depends(require_call_context)):
     # PROP-606 follow-up (SECURITY_AUDIT.md section 4): per-tenant, not
     # per-caller -- the caller is always the same authenticated
     # orchestrator, what this actually protects is one tenant's calls
     # from monopolizing shared Postgres/Redis that every other tenant's
     # calls also depend on.
-    await enforce_rate_limit(get_redis_client(), key=request.tenant_id)
+    await enforce_rate_limit(get_redis_client(), key=context.tenant_id)
 
     if request.name not in TOOLS:
         raise HTTPException(status_code=404, detail=f"Unknown tool: {request.name}")
@@ -105,15 +136,33 @@ async def call_tool(request: ToolCallRequest):
     except ValidationError as exc:
         raise HTTPException(status_code=422, detail=exc.errors()) from exc
 
+    # PV-AI-05: per-call, per-tool budget, after validation (a malformed
+    # call costs nothing) and before any side effect.
+    redis_client = get_redis_client()
+    budget = await tool_budget.reserve(redis_client, context.tenant_id, context.call_id, request.name)
+    if budget is False:
+        return {"name": request.name, "result": tool_budget.budget_exceeded_result(request.name, tool_budget.TOOL_BUDGETS[request.name])}
+
     extra_kwargs = {}
     if request.name in CONTEXT_ARG_TOOLS:
-        extra_kwargs = {"caller_phone_number": request.caller_phone_number, "lead_id": request.lead_id}
+        extra_kwargs = {"caller_phone_number": context.caller_phone_number, "lead_id": context.lead_id}
+    if request.name in CALL_SCOPED_TOOLS:
+        extra_kwargs["call_id"] = context.call_id
 
-    async with tenant_connection(request.tenant_id) as connection:
-        try:
-            result = await handler(connection, args, tenant_id=request.tenant_id, **extra_kwargs)
-        except ValueError as exc:
-            raise HTTPException(status_code=422, detail=str(exc)) from exc
+    try:
+        async with tenant_connection(context.tenant_id) as connection:
+            try:
+                result = await handler(connection, args, tenant_id=context.tenant_id, **extra_kwargs)
+            except ValueError as exc:
+                raise HTTPException(status_code=422, detail=str(exc)) from exc
+    except BaseException:
+        # Nothing happened (or the transaction rolled back), so a
+        # refundable budget gets its unit back.
+        if budget and budget.refund_when_not_acted:
+            await tool_budget.refund(redis_client, context.tenant_id, context.call_id, budget)
+        raise
+    if budget and budget.refund_when_not_acted and not tool_budget.acted(result):
+        await tool_budget.refund(redis_client, context.tenant_id, context.call_id, budget)
     return {"name": request.name, "result": result}
 
 

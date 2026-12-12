@@ -112,6 +112,26 @@ scenario. It is an API-costing live test and has not yet been rerun with
 a real Gemini key after this addition; the prompt requirement is not
 proof that the model follows it on every call.
 
+**2026-12-11 — deterministic opening (PV-DISC-01).** The prompt
+requirement above is no longer the only disclosure. The orchestrator now
+plays a committed recording before any agent audio, on the Gemini and
+fallback paths alike: AI assistant, call transcribed ("transcribed", not
+"recorded" — no audio is recorded anywhere), privacy notice available on
+request, a person available on request. It writes two `consent_records`
+rows (`recording`, `data_processing`, `verbal`, evidence including
+`OPENING_SCRIPT_VERSION`). Full detail and the stated costs (~14s before
+the greeting; caller not heard during it; interim non-production voice)
+are in `../orchestrator/README.md` "Security controls".
+
+**Consent objection — residual, deliberately signal-only.** "Caller
+continuing = consent" is the consent model. `guardrails.detect_consent_objection`
+recognises phrasings like "don't record this" / "I don't consent" and
+writes a `consent_objection` compliance event, but nothing acts on it:
+a heuristic is not reliable enough to end a call on, the caller has been
+told a person is available, and a request for one is now honoured
+deterministically (§5). Ending or transferring on objection needs a
+product/legal decision first.
+
 ## 3. PII masking (PROP-506)
 
 `pii_masking.py`'s `mask_pii()` — Presidio (regex+NER hybrid) over
@@ -157,6 +177,38 @@ what the plan's own demo scenarios and DoD criteria actually specify in
 detail; India/UAE are named but never worked through to the same level
 of concreteness in the plan text itself.
 
+## 3a. Deterministic call guardrails — `guardrails.py` (2026-12-11)
+
+Pattern lists in the same spirit (and with the same honest limit) as
+`fair_housing_filter.py`, run by the orchestrator on finished
+utterances; every match is a row in `compliance_events` (016) with
+masked text. `event_type` values added: `pci_card_number`,
+`prompt_injection`, `consent_objection`, `output_ai_identity_denial`,
+`output_prompt_leak`, `output_prohibited_claim`.
+
+- **PV-PRIV-05 card numbers**: Luhn-valid 13-19 digit runs, digits or
+  spoken words; masked in every transcript copy, recorded, one spoken
+  warning per call. Residual: audio already reached the speech model.
+- **PV-AI-03 prompt injection**: recorded every hit; 3rd hit transfers
+  (or plays a fixed steering clip). One known false-positive shape
+  ("you are now ...") is pinned in the test.
+- **PV-AI-07**: Fair Housing now **enforces by default**
+  (`FAIR_HOUSING_ENFORCE=false` restores shadow mode). The caller-side
+  real-audio verification from §1 is still outstanding — enforcing
+  before that is a deliberate risk trade: a false positive now replaces
+  a legitimate answer, where before a true positive went unenforced.
+- **PV-AI-04 output (light)**: agent denial of AI status (spoken
+  correction, max 2/call), prompt-leak phrases or an 8-word verbatim run
+  of the system prompt, prohibited claims (guaranteed appreciation,
+  school quality, neighbourhood steering, legal/tax advice). Detection
+  happens after the audio was heard: it records and corrects, it does
+  not prevent. No canary token (would need a prompt change).
+
+**Verified 2026-12-11**: compliance suite 161/161 (69 before:
+`test_pan_detection.py` 16, `test_injection_guardrail.py` 51,
+`test_output_guardrail.py` 25 new); orchestrator wiring
+`tests/test_caller_guardrails.py` 9/9 against real Postgres.
+
 ## 5. Escalation workflows
 
 Two distinct kinds of escalation, both engine-agnostic by design (see
@@ -166,8 +218,12 @@ each's own README for full detail):
   + `pre_transfer_summary.py`. Triggered by the caller explicitly asking
   for a person (`system_prompt.py`'s "Transferring to a human" section
   instructs Gemini to call `transfer_to_human_agent` immediately, no
-  clarifying questions). Sends a context SMS to the broker (caller phone,
-  transfer reason, latest BANT snapshot, recent transcript) *before*
+  clarifying questions). **Since 2026-12-11 (PV-DISC-03) also
+  deterministic**: a spoken request for a person or keypad 0 transfers
+  without the model (orchestrator README, "Security controls"); this is
+  also the only route to a person while on the tool-less fallback.
+  Sends a context SMS to the broker (caller phone, redacted transfer
+  reason, latest BANT snapshot — **no transcript text since PV-PRIV-09**) *before*
   hard-transferring the caller's SIP leg via LiveKit's
   `TransferSIPParticipant` API. Not live-verified (no real SIP deployment).
 - **Engine escalation / fallback (PROP-501/502)** — `services/fallback-pipeline/`.
@@ -204,3 +260,8 @@ beyond the swap/transfer call itself.
 - [ ] Consent management / outbound-calling compliance (TCPA prior
       consent, DND scrubbing) — not applicable yet, this system is
       inbound-only.
+- [x] Deterministic opening disclosure + consent_records (PV-DISC-01),
+      card/injection/output guardrails and deterministic escalation —
+      tested 2026-12-11 (§2, §3a, §5).
+- [ ] Opening disclosure and guardrails heard on a real SIP call.
+- [ ] Decision on what a detected consent objection should do (§2).

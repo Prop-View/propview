@@ -228,3 +228,15 @@ def test_prompt_requires_a_tool_behind_a_cancellation():
 def test_prompt_handles_more_than_one_booking():
     prompt = build_system_prompt()
     assert "needs_disambiguation" in prompt
+
+
+def test_prompt_requires_caller_verification_before_booking_changes():
+    """PV-CALLER-01: the agent must route verification_required through the
+    two verification tools, never confirm a booking exists first, and offer a
+    person when verification isn't possible."""
+    prompt = build_system_prompt()
+    assert "verification_required" in prompt
+    assert "send_verification_code" in prompt
+    assert "confirm_verification_code" in prompt
+    assert "Never** say whether they have a booking" in prompt
+    assert "transfer them to a" in prompt

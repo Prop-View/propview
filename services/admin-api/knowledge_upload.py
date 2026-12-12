@@ -14,6 +14,7 @@ from google import genai
 from google.genai.errors import APIError
 
 from db import tenant_connection
+from pii import mask_text
 
 MAX_DOCUMENT_BYTES = 10 * 1024 * 1024
 ALLOWED_SUFFIXES = {".txt", ".md", ".pdf"}
@@ -77,6 +78,10 @@ async def ingest_document(
         chunks = chunks_for_upload(temp_path, upload.filename)
     if not chunks:
         raise HTTPException(status_code=422, detail="Document contains no extractable text")
+    if source_type == "transcript":
+        # PV-PRIV-02: call transcripts carry caller PII; mask before the
+        # text is embedded (sent to the embedding provider) or stored.
+        chunks = [mask_text(chunk) for chunk in chunks]
 
     if project_id is not None or property_id is not None:
         async with tenant_connection(tenant_id) as conn:
