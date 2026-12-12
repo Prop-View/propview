@@ -25,3 +25,6 @@ test-results
 *.njsproj
 *.sln
 *.sw?
+
+# Landing-only marketing build (npm run build:site)
+landing-page/dist

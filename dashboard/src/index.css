@@ -30,10 +30,15 @@
   src: url(https://cdnjs.cloudflare.com/ajax/libs/inter-font/4.1/InterVariable.woff2) format('woff2');
 }
 
-* {
-  margin: 0;
-  padding: 0;
-  box-sizing: border-box;
+/* Must live in the base layer: unlayered rules beat Tailwind v4's layered
+   utilities, so a bare `* { padding: 0 }` here silently cancelled every
+   p-*/m-* class in the dashboard. */
+@layer base {
+  * {
+    margin: 0;
+    padding: 0;
+    box-sizing: border-box;
+  }
 }
 
 body {

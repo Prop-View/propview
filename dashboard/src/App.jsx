@@ -1,4 +1,4 @@
-import { useEffect, useState } from 'react'
+import { lazy, Suspense, useEffect, useState } from 'react'
 import { BrowserRouter, Navigate, Route, Routes } from 'react-router-dom'
 import { api, isAuthenticated, onAuthExpired } from './api'
 import Layout from './components/Layout'
@@ -15,10 +15,14 @@ import Appointments from './pages/Appointments'
 import CallDetail from './pages/CallDetail'
 import Calls from './pages/Calls'
 import Dashboard from './pages/Dashboard'
+import Landing from '../landing-page/src/Landing'
 import Leads from './pages/Leads'
 import Properties from './pages/Properties'
 import Settings from './pages/Settings'
 import Usage from './pages/Usage'
+
+// Dev-only design sheet for the animation cast; never shipped in production builds.
+const CharacterSheet = import.meta.env.DEV ? lazy(() => import('../landing-page/src/characters/CharacterSheet')) : null
 
 export default function App() {
   return (
@@ -49,6 +53,12 @@ function AppRoutes() {
       <Route path="/forgot-password" element={authed ? <Navigate to="/" replace /> : <ForgotPassword />} />
       <Route path="/reset-password" element={authed ? <Navigate to="/" replace /> : <ResetPassword />} />
       <Route path="/accept-invitation" element={authed ? <Navigate to="/" replace /> : <AcceptInvitation />} />
+      {/* Visitors get the marketing site at / ; signed-in users get their dashboard. */}
+      <Route path="/welcome" element={<Landing />} />
+      {import.meta.env.DEV && (
+        <Route path="/dev/characters" element={<Suspense fallback={null}><CharacterSheet /></Suspense>} />
+      )}
+      {!authed && <Route path="/" element={<Landing />} />}
       <Route element={authed ? <Layout onLogout={logout} /> : <Navigate to="/login" replace />}>
           <Route path="/" element={<Dashboard />} />
           <Route path="/calls" element={<Calls />} />

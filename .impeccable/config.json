@@ -1,0 +1,17 @@
+{
+  "detector": {
+    "ignoreRules": [],
+    "ignoreFiles": [],
+    "ignoreValues": [
+      {
+        "rule": "broken-image",
+        "value": "*",
+        "files": [
+          "dashboard/landing-page/src/Landing.jsx"
+        ],
+        "createdAt": "2026-12-01T14:27:30.164Z",
+        "reason": "Claude: <Img name=...> wrapper builds src/srcSet internally from generated /landing/*.webp files (verified rendering in browser QA); earlier ignore was scoped to the dashboard-relative path"
+      }
+    ]
+  }
+}

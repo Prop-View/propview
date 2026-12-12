@@ -1,0 +1,17 @@
+{
+  "detector": {
+    "ignoreRules": [],
+    "ignoreFiles": [],
+    "ignoreValues": [
+      {
+        "rule": "broken-image",
+        "value": "*",
+        "files": [
+          "landing-page/src/Landing.jsx"
+        ],
+        "createdAt": "2026-12-01T09:14:54.031Z",
+        "reason": "Claude: <Img name=...> wrapper component builds src/srcSet internally from generated /landing/*.webp files; detector reads it as a bare img tag"
+      }
+    ]
+  }
+}
