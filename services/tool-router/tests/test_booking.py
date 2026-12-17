@@ -253,7 +253,7 @@ def test_book_site_visit_creates_appointment_and_sends_sms(client, property_id):
         resp = call_tool(
             client,
             "book_site_visit",
-            {"property_id": property_id, "slot_start": slot_start, "slot_end": slot_end},
+            {"property_id": property_id, "slot_start": slot_start, "slot_end": slot_end, "confirmed": True},
             caller_phone_number="+15125550200",
         )
 
@@ -270,6 +270,104 @@ def test_book_site_visit_creates_appointment_and_sends_sms(client, property_id):
     # string that went in -- hence startswith rather than equality.
     _, kwargs = mock_service.events().insert.call_args
     assert kwargs["body"]["start"]["dateTime"].startswith(slot_start)
+
+
+def _rows_for(phone: str) -> tuple[int, int]:
+    """(appointments, contacts) for one caller. An unconfirmed booking must
+    add neither -- not the appointment, and not the contact/lead that
+    ensure_contact_and_lead would otherwise mint on the way past."""
+
+    async def run():
+        conn = await asyncpg.connect(os.environ["DATABASE_URL"])
+        try:
+            await conn.execute("SELECT set_config('app.tenant_id', $1, false)", TEST_TENANT)
+            appointments = await conn.fetchval(
+                """
+                SELECT count(*) FROM appointments a
+                JOIN leads l ON l.id = a.lead_id
+                JOIN contacts c ON c.id = l.contact_id
+                WHERE a.tenant_id = $1 AND c.phone_number = $2
+                """,
+                TEST_TENANT,
+                phone,
+            )
+            contacts = await conn.fetchval(
+                "SELECT count(*) FROM contacts WHERE tenant_id = $1 AND phone_number = $2",
+                TEST_TENANT,
+                phone,
+            )
+            return appointments, contacts
+        finally:
+            await conn.close()
+
+    return asyncio.run(run())
+
+
+def test_book_site_visit_without_confirmed_books_nothing(client, property_id):
+    """PV-AI-05 two-step. Regression test for call 008d (2026-12-17): the
+    model answered "is Thursday at 2 free?" and booked it in the same turn,
+    with no caller input in between. The prompt had forbidden that since
+    2026-12-08 and it happened anyway, so the guard is now in the tool."""
+    phone = "+15555550160"
+    mock_service = _mock_calendar_build()
+    # _mock_calendar_build itself calls events().insert() once to wire up
+    # the return value, so assert_not_called() can never hold here -- the
+    # question is whether *this* call adds another one.
+    inserts_before = mock_service.events().insert.call_count
+    before = _rows_for(phone)
+
+    with patch("calendar_client.build", return_value=mock_service), patch("sms_dispatch.Client") as twilio:
+        resp = call_tool(
+            client,
+            "book_site_visit",
+            {"property_id": property_id, "slot_start": "2026-09-12T10:00:00", "slot_end": "2026-09-12T10:30:00"},
+            caller_phone_number=phone,
+        )
+
+    assert resp.status_code == 200, resp.text
+    result = resp.json()["result"]
+    assert result["booked"] is False
+    assert result["confirmation_required"] is True
+    # The slot comes back for the agent to read out, normalized to the
+    # tenant's zone -- so what is confirmed is what will be booked.
+    assert result["slot_start"].startswith("2026-09-12T10:00:00")
+    assert result["slot_end"].startswith("2026-09-12T10:30:00")
+
+    # Nothing happened anywhere, not just in the response.
+    assert mock_service.events().insert.call_count == inserts_before
+    twilio.return_value.messages.create.assert_not_called()
+    assert _rows_for(phone) == before
+
+
+def test_book_site_visit_two_step_books_exactly_once(client, property_id):
+    """The confirmed call after an unconfirmed one books, and books one --
+    the first call must not leave a half-made booking for it to duplicate."""
+    phone = "+15555550161"
+    slot_start, slot_end = "2026-09-12T14:00:00", "2026-09-12T14:30:00"
+    appointments_before, _ = _rows_for(phone)
+
+    with patch("calendar_client.build", return_value=_mock_calendar_build()), patch("sms_dispatch.Client") as twilio:
+        twilio.return_value.messages.create.return_value = MagicMock(sid="SM_two_step")
+        first = call_tool(
+            client,
+            "book_site_visit",
+            {"property_id": property_id, "slot_start": slot_start, "slot_end": slot_end},
+            caller_phone_number=phone,
+        )
+        second = call_tool(
+            client,
+            "book_site_visit",
+            {"property_id": property_id, "slot_start": slot_start, "slot_end": slot_end, "confirmed": True},
+            caller_phone_number=phone,
+        )
+
+    assert first.json()["result"]["confirmation_required"] is True
+    assert second.status_code == 200, second.text
+    assert second.json()["result"]["booked"] is True
+    assert second.json()["result"]["appointment_id"]
+
+    appointments_after, _ = _rows_for(phone)
+    assert appointments_after == appointments_before + 1
 
 
 def test_booking_uses_tenant_calendar_and_sms_settings(client, property_id):
@@ -329,6 +427,7 @@ def test_booking_uses_tenant_calendar_and_sms_settings(client, property_id):
                     "property_id": property_id,
                     "slot_start": "2026-09-09T10:00:00",
                     "slot_end": "2026-09-09T10:30:00",
+                    "confirmed": True,
                 },
                 caller_phone_number="+15125550202",
             )
@@ -379,7 +478,7 @@ def test_book_site_visit_rejects_already_booked_slot(client, property_id):
         resp = call_tool(
             client,
             "book_site_visit",
-            {"property_id": property_id, "slot_start": slot_start, "slot_end": slot_end},
+            {"property_id": property_id, "slot_start": slot_start, "slot_end": slot_end, "confirmed": True},
             caller_phone_number="+15125550201",
         )
 
@@ -431,7 +530,7 @@ def test_opted_out_contact_gets_the_booking_but_no_confirmation_sms(client, prop
         resp = call_tool(
             client,
             "book_site_visit",
-            {"property_id": property_id, "slot_start": "2026-09-11T11:00:00", "slot_end": "2026-09-11T11:30:00"},
+            {"property_id": property_id, "slot_start": "2026-09-11T11:00:00", "slot_end": "2026-09-11T11:30:00", "confirmed": True},
             caller_phone_number=phone,
         )
     assert resp.status_code == 200, resp.text
@@ -456,6 +555,7 @@ def test_agent_name_is_stored_without_non_name_pii(client, property_id):
                 "slot_start": "2026-09-11T13:00:00",
                 "slot_end": "2026-09-11T13:30:00",
                 "agent_name": "Pat Agent 555-555-0153 pat@example.com",
+                "confirmed": True,
             },
             caller_phone_number=phone,
         )

@@ -37,6 +37,26 @@ class BookSiteVisitArgs(BaseModel):
     slot_start: str = Field(..., min_length=10, max_length=40)
     slot_end: str = Field(..., min_length=10, max_length=40)
     agent_name: str | None = Field(None, max_length=100)
+    # PV-AI-05, same two-step as cancel_appointment/reschedule_appointment.
+    # Added 2026-12-17 after call 008d: asked "can I see it Thursday at 2?",
+    # the model called check_calendar_slots, said the slot was free, and
+    # booked it in the same turn with no caller input in between (no
+    # caller_utterance_closed between the two tool calls in the log). The
+    # prompt has forbidden exactly this since 2026-12-08 ("A question about
+    # a time is not permission to book it") and it happened anyway, twice.
+    # The two tools that *change* a booking were already mechanically
+    # guarded; the one that creates one was guarded by instruction alone,
+    # which is the wrong way round -- an unwanted appointment lands on a
+    # real agent's diary.
+    confirmed: bool = Field(
+        False,
+        description=(
+            "Set true ONLY after you have read the exact date and time back to the caller and "
+            "they clearly said yes to booking it. Omit it (or false) on the first call: the tool "
+            "then returns confirmation_required with the slot it would book, and books nothing. "
+            "A caller asking whether a time is free is not asking you to book it."
+        ),
+    )
 
 
 async def book_site_visit(
@@ -55,7 +75,6 @@ async def book_site_visit(
         raise ValueError("caller_phone_number is required to book a site visit")
 
     await require_visible_property(connection, tenant_id, args.property_id)
-    contact_id, lead_id = await ensure_contact_and_lead(connection, tenant_id, caller_phone_number, lead_id)
 
     client = await get_calendar_client(connection, tenant_id)
     settings = await get_tenant_operational_settings(connection, tenant_id)
@@ -64,6 +83,33 @@ async def book_site_visit(
         client.normalize_datetime(parse_iso_datetime(args.slot_end)),
     )
     duration_minutes = int((slot.end - slot.start).total_seconds() // 60)
+
+    # Everything above this line is validation and reads only, so an
+    # unconfirmed call genuinely changes nothing -- including not minting a
+    # contact/lead row, which is why ensure_contact_and_lead moved below the
+    # guard rather than staying with the other setup. The slot is echoed
+    # back normalized (tenant time zone), so the agent reads back the time
+    # the caller will actually get, not the string the model typed.
+    #
+    # Deliberately no freebusy re-check here: check_calendar_slots has just
+    # run, and the authoritative check is the one under the lock below. A
+    # second Google round trip on every booking would add ~750ms to the turn
+    # to re-answer a question asked moments ago.
+    if not args.confirmed:
+        return {
+            "booked": False,
+            "confirmation_required": True,
+            "property_id": args.property_id,
+            "slot_start": slot.start.isoformat(),
+            "slot_end": slot.end.isoformat(),
+            "message": (
+                "Nothing has been booked. Read this date and time back to the caller and ask "
+                "them to confirm; only if they clearly say yes, call book_site_visit again with "
+                "confirmed=true and these exact slot_start/slot_end values."
+            ),
+        }
+
+    contact_id, lead_id = await ensure_contact_and_lead(connection, tenant_id, caller_phone_number, lead_id)
 
     lock_key = slot_lock_key(tenant_id, "primary", slot.start.isoformat())
     async with SlotLock(get_redis_client(), lock_key):
@@ -151,6 +197,7 @@ async def book_site_visit(
         pass
 
     return {
+        "booked": True,
         "appointment_id": appointment_id,
         "calendar_event_id": event_id,
         "scheduled_at": slot.start.isoformat(),

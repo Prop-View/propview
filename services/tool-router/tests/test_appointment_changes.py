@@ -181,7 +181,7 @@ def _book(client, property_id, service, day, hour):
         resp = call_tool(
             client,
             "book_site_visit",
-            {"property_id": property_id, "slot_start": _naive(day, hour), "slot_end": _naive(day, hour, 30)},
+            {"property_id": property_id, "slot_start": _naive(day, hour), "slot_end": _naive(day, hour, 30), "confirmed": True},
         )
     assert resp.status_code == 200, resp.text
     return resp.json()["result"]
