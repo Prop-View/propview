@@ -518,12 +518,15 @@ claimed as verified.
 
 Security gaps recorded 2026-12-11 (see "Security controls" above):
 
-- [ ] Admin API Docker image cannot mask PII: `Dockerfile` copies only
-      `services/admin-api/`, so `../compliance/pii_masking.py` and the
-      spaCy model are absent -- transcript uploads and lead-note edits
-      return 503 there until the image includes both.
-- [ ] Dashboard: MFA prompts (`mfa_required`, `mfa_enrollment_required`),
-      re-auth prompt (`reauth_required`), fragment tokens, and
-      `credentials: 'include'` on calendar connect are not built yet.
+- [x] Admin API Docker image can mask PII: it now includes
+      `pii_masking.py`, the pinned spaCy model and the `db/ingestion`
+      helpers. **Verified 2026-12-17** by masking a phone number inside the
+      built image (`scripts/smoke_test_images.sh`, also run in CI).
+- [x] Dashboard: MFA sign-in, enrollment and recovery codes, the re-auth
+      prompt, fragment tokens, and `credentials: 'include'` on calendar
+      connect. **Verified 2026-12-17** in a browser against the built
+      images with `MFA_REQUIRED_FOR_OWNERS=true`. The calendar binding
+      cookie was not exercised against real Google. The three opt-in flags
+      still default to off; turn them on per deployment.
 - [ ] Audit log is append-only but not hash-chained (PV-LOG-01 target).
 - [ ] Inbound Twilio webhook not yet exercised by real Twilio traffic.

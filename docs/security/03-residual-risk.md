@@ -10,6 +10,10 @@ controls only take effect after deployment steps that need cloud or vendor acces
 environment doesn't have. **Nothing has been verified on a real phone call, with a real Gemini
 session, or in GCP.** Those checks are listed in §4 and are launch blockers.
 
+> **Update 2026-12-17:** V6 and V8 are closed, V7 is closed for the pages tested, and V1's cause is
+> fixed. CI's first scanner runs (2026-12-12) were triaged. Details are in the rows below. The sections
+> otherwise describe 2026-12-11.
+
 ## 1. What was run (2026-12-11, local, real Postgres 16 + Redis 7, `propview_app` role)
 
 | Suite | Result | Before this program |
@@ -90,14 +94,14 @@ Do these in staging first; several changes break if applied piecemeal (risk R22)
 
 | # | Item | Why it matters | How to close |
 |---|---|---|---|
-| V1 | **Gemini Live returned HTTP 404** for `gemini-3.8-live` and `gemini-3.1-flash-live-preview` with the dev key (R21) | Every call may fall back to the tool-less cascade | Confirm the model ID and key tier; one live test call |
+| V1 | **Cause found and fixed 2026-12-15:** google-genai 3.x defaults to API v1, where Live 404s; the client now pins `v1alpha`. Still needs a check of `gemini-3.8-live` specifically. Original finding: **Gemini Live returned HTTP 404** for `gemini-3.8-live` and `gemini-3.1-flash-live-preview` with the dev key (R21) | Every call may fall back to the tool-less cascade | Confirm the model ID and key tier; one live test call |
 | V2 | Opening disclosure on a real call; production voice render (`generate_system_clips.py --voice Kore`) | R2, legal disclosure | Render the clips with a working key; listen; place a SIP test call |
 | V3 | e2e-voice battery + new scenarios 16–21 and the red-team voice catalog against the real model | AI-identity, steering, card-number, prompt-extraction behavior is only prompt-level today | Run with a paid key; record the results in the model card |
 | V4 | Fair Housing filter, escalation keywords and DTMF 0 against real caller audio over SIP | Guardrails act on transcripts whose live quality is unmeasured | SIP test calls with scripted utterances |
 | V5 | Gemini accepting the stricter tool schemas (`additionalProperties:false`, `maxLength`) | A schema Gemini rejects would break every tool | One live session that fetches `/tools/schema` |
-| V6 | Docker images build and run as non-root | Permission errors at startup | `docker build` + smoke run per image; Trivy |
-| V7 | Dashboard CSP doesn't break the app | Blank page if CSP blocks something | Load the dashboard behind nginx; check the console |
-| V8 | Dashboard support for MFA, re-auth and fragment tokens | MFA and re-auth flows are API-only, so owners can't use them | Dashboard changes (listed in §6) |
+| V6 | **Closed 2026-12-17** (all 7 build, import their entrypoints as non-root, and have no fixable CRITICAL CVEs; this found tool-router and follow-up images that could not start, and a worker image without the fallback SDKs). Docker images build and run as non-root | Permission errors at startup | `docker build` + smoke run per image; Trivy |
+| V7 | **Login, dashboard and settings checked 2026-12-17** behind nginx with no CSP errors; other pages not checked. Dashboard CSP doesn't break the app | Blank page if CSP blocks something | Load the dashboard behind nginx; check the console |
+| V8 | **Closed 2026-12-17.** Dashboard support for MFA, re-auth and fragment tokens | MFA and re-auth flows are API-only, so owners can't use them | Dashboard changes (listed in §6) |
 
 ## 5. Residual risks that need explicit acceptance (exec owner sign-off)
 
@@ -131,7 +135,7 @@ Do these in staging first; several changes break if applied piecemeal (risk R22)
   - GOV-04: DPAs.
   - GOV-06: CODEOWNERS and branch protection.
   - GOV-09: named owners and the training record.
-- **Dashboard changes for the user's own frontend** (not edited by this program):
+- **Dashboard changes** (done 2026-12-17; the flags named here still default to off):
   - handle `mfa_required`, `mfa_enrollment_required` and `reauth_required`;
   - add an MFA enrollment page;
   - read `#token=` from the link, then enable `ACCOUNT_LINK_TOKEN_IN_FRAGMENT`;
