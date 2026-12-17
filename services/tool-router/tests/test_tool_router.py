@@ -212,6 +212,8 @@ def test_tools_schema_lists_all_tools(client):
         "search_properties",
         "get_property_details",
         "search_knowledge_base",
+        "get_commute_times",
+        "get_nearby_places",
         "update_lead_qualification",
         "check_calendar_slots",
         "book_site_visit",

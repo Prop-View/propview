@@ -59,6 +59,7 @@ from telemetry import CallTelemetry, log_event
 from tool_client import ToolRouterClient
 from transcript_store import save_interaction
 from vocal_filler import ACK_PREFIX, VocalFillerPlayer
+from external_tts import voicestudio_from_env
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "vap-sidecar"))
 from vap_processor import SpeechActivityDetector  # noqa: E402
@@ -290,7 +291,7 @@ class CallOrchestrator:
         tenant_id: str = "default",
         vad_detector: SpeechActivityDetector | None = None,
         filler_delay_seconds: float = DEFAULT_FILLER_DELAY_SECONDS,
-        ack_delay_seconds: float = DEFAULT_ACK_DELAY_SECONDS,
+        ack_delay_seconds: float | None = DEFAULT_ACK_DELAY_SECONDS,
         lk_api: api.LiveKitAPI | None = None,
         broker_phone_number: str | None = None,
         sms_sender_number: str | None = None,
@@ -316,6 +317,9 @@ class CallOrchestrator:
     ):
         self._room = room
         self._gemini = gemini_session
+        # EXTERNAL_TTS=voicestudio (test mode): Gemini's audio is dropped and
+        # its transcript is spoken by a local VoiceStudio server instead.
+        self._external_tts = None
         self._session_store = session_store
         # PROP-204: None disables the live Redis context window entirely --
         # the in-memory _transcript_lines/_transcript_buffer below (and the
@@ -468,6 +472,9 @@ class CallOrchestrator:
             await self._session_store.create_session(call_id=self._room.name, room_name=self._room.name)
 
         self._publish_source = rtc.AudioSource(sample_rate=GEMINI_OUTPUT_RATE_HZ, num_channels=1)
+        self._external_tts = voicestudio_from_env(self._publish_source, self._on_external_tts_speaking)
+        if self._external_tts is not None:
+            self._external_tts.start()
         track = rtc.LocalAudioTrack.create_audio_track(AGENT_TRACK_NAME, self._publish_source)
         await self._room.local_participant.publish_track(
             track, rtc.TrackPublishOptions(source=rtc.TrackSource.SOURCE_MICROPHONE)
@@ -791,6 +798,8 @@ class CallOrchestrator:
                     self._health_monitor.record_response_latency(latency_ms)
                     if self._health_monitor.should_fallback and await self._switch_to_fallback():
                         return  # this generator is bound to the OLD session -- the supervisor loop restarts against the new one
+                if self._external_tts is not None:
+                    continue  # spoken from the transcript instead (see TranscriptChunk below)
                 self._agent_speaking = True
                 frame = rtc.AudioFrame(
                     data=event.data,
@@ -804,7 +813,11 @@ class CallOrchestrator:
                 self._end_barge_in_suppression("turn_complete")
                 self._complete_utterance("agent")
                 self._suppress_gemini_audio = False
-                if self._fair_housing_response_task is None or self._fair_housing_response_task.done():
+                if self._external_tts is not None:
+                    # The external voice lags Gemini; it reports its own
+                    # speaking state as it actually plays.
+                    self._external_tts.flush()
+                elif self._fair_housing_response_task is None or self._fair_housing_response_task.done():
                     self._agent_speaking = False
                 self._telemetry.record_turn_complete()
             elif isinstance(event, Interrupted):
@@ -821,6 +834,8 @@ class CallOrchestrator:
                 self._agent_speaking = False
                 self._suppress_gemini_audio = False
                 self._cancel_fair_housing_response()
+                if self._external_tts is not None:
+                    self._external_tts.cancel()
                 self._publish_source.clear_queue()
                 self._flush_transcript_buffer("agent", interrupted=True)
                 self._stop_ack_filler()
@@ -833,7 +848,19 @@ class CallOrchestrator:
                 self._stop_ack_filler()
                 await self._handle_tool_call_event(event)
             elif isinstance(event, TranscriptChunk):
+                if (
+                    self._external_tts is not None
+                    and event.speaker == "agent"
+                    and not (self._suppress_gemini_audio or self._barge_in_pending)
+                    and not (self._system_clip_playing or self._ai_audio_blocked)
+                ):
+                    self._external_tts.feed(event.text)
                 self._record_transcript_chunk(event)
+
+    def _on_external_tts_speaking(self, speaking: bool) -> None:
+        self._agent_speaking = speaking
+        if speaking:
+            self._mark_agent_activity()
 
     def _handle_predictive_speech_start(self) -> None:
         """PROP-203: the VAP sidecar detected caller speech onset locally --
@@ -854,6 +881,8 @@ class CallOrchestrator:
         self._agent_speaking = False
         self._begin_barge_in_suppression()
         self._cancel_fair_housing_response()
+        if self._external_tts is not None:
+            self._external_tts.cancel()
         self._publish_source.clear_queue()
         self._flush_transcript_buffer("agent", interrupted=True)
         if self._active_filler is not None:
@@ -1190,8 +1219,8 @@ class CallOrchestrator:
         over with its own clip set, by barge-in, or by Fair Housing
         enforcement -- so a fast turn plays nothing at all.
         """
-        if self._publish_source is None:
-            return
+        if self._publish_source is None or self._ack_delay_seconds is None:
+            return  # None disables ack fillers entirely
         self._stop_ack_filler()  # never let two overlap on one AudioSource
         ack = VocalFillerPlayer(
             self._publish_source,
@@ -1868,6 +1897,8 @@ class CallOrchestrator:
         return "unknown"
 
     async def aclose(self) -> None:
+        if self._external_tts is not None:
+            await self._external_tts.aclose()
         # Flush any incomplete utterance still sitting in the per-speaker
         # buffers (e.g. the call ended mid-sentence) so it isn't lost. Done
         # before the cancel loop below, but tracked separately: this can

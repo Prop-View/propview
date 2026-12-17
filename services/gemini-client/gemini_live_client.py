@@ -149,7 +149,13 @@ class GeminiLiveSession:
         language_code: str | None = None,
         start_sensitivity_high: bool = True,
     ):
-        self._client = genai.Client(api_key=api_key or os.environ["GEMINI_API_KEY"])
+        # Pin the API version: google-genai 3.x defaults to v1, where the
+        # Live (bidi WebSocket) endpoint 404s for every model. Verified
+        # 2026-12-15 with google-genai 3.3.0: v1alpha connects, v1 does not.
+        self._client = genai.Client(
+            api_key=api_key or os.environ["GEMINI_API_KEY"],
+            http_options={"api_version": os.environ.get("GEMINI_API_VERSION", "v1alpha")},
+        )
         self._model = model or os.environ.get("GEMINI_LIVE_MODEL", DEFAULT_MODEL)
 
         # GEMINI_VOICE_NAME (env, or the voice_name argument) selects one of
@@ -203,13 +209,42 @@ class GeminiLiveSession:
         # log is the measurement: compare it against the numbers above.
         # `start_sensitivity_high=False` restores the previous default
         # so the two are comparable on consecutive calls.
-        realtime_input_config = None
+        #
+        # End of speech is the other half. Left at Gemini's default, the
+        # 2026-12-15 test call had the agent answering into the caller's
+        # mid-sentence pauses ("I want I'm looking for...", "Aham, so...").
+        # LOW end sensitivity plus a longer silence window makes Gemini wait
+        # for a real pause before taking the turn. The cost is that much
+        # extra latency on every reply, so tune it by ear:
+        # GEMINI_END_OF_SPEECH_SILENCE_MS (default 900) and
+        # GEMINI_END_OF_SPEECH_SENSITIVITY ("low" default, "high", or ""
+        # to leave Gemini's default).
+        end_sensitivity = os.environ.get("GEMINI_END_OF_SPEECH_SENSITIVITY", "low").strip().lower()
+        silence_ms_raw = os.environ.get("GEMINI_END_OF_SPEECH_SILENCE_MS", "900").strip()
+        activity_detection_kwargs: dict = {}
         if start_sensitivity_high:
+            activity_detection_kwargs["start_of_speech_sensitivity"] = types.StartSensitivity.START_SENSITIVITY_HIGH
+        if end_sensitivity == "low":
+            activity_detection_kwargs["end_of_speech_sensitivity"] = types.EndSensitivity.END_SENSITIVITY_LOW
+        elif end_sensitivity == "high":
+            activity_detection_kwargs["end_of_speech_sensitivity"] = types.EndSensitivity.END_SENSITIVITY_HIGH
+        if silence_ms_raw:
+            activity_detection_kwargs["silence_duration_ms"] = int(silence_ms_raw)
+
+        realtime_input_config = None
+        if activity_detection_kwargs:
             realtime_input_config = types.RealtimeInputConfig(
-                automatic_activity_detection=types.AutomaticActivityDetection(
-                    start_of_speech_sensitivity=types.StartSensitivity.START_SENSITIVITY_HIGH,
-                ),
+                automatic_activity_detection=types.AutomaticActivityDetection(**activity_detection_kwargs),
             )
+
+        # GEMINI_GOOGLE_SEARCH=true adds Gemini's built-in Google Search
+        # grounding next to the Tool Router functions, so the agent can
+        # answer general/current questions it has no tool for. Off by
+        # default: it adds latency to the turns that use it, and its results
+        # are web text, so the system prompt's fair-housing and
+        # listing-facts-only rules are what keep it in bounds.
+        if os.environ.get("GEMINI_GOOGLE_SEARCH", "false").strip().lower() in {"1", "true", "yes", "on"}:
+            tools = [*(tools or []), types.Tool(google_search=types.GoogleSearch())]
 
         self._config = types.LiveConnectConfig(
             response_modalities=["AUDIO"],

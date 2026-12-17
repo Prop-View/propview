@@ -69,6 +69,9 @@ TOOL_BUDGETS: dict[str, Budget] = {
     "get_property_details": Budget("get_property_details", _limit("get_property_details", 30)),
     "search_knowledge_base": Budget("search_knowledge_base", _limit("search_knowledge_base", 30)),
     "check_calendar_slots": Budget("check_calendar_slots", _limit("check_calendar_slots", 30)),
+    # Each of these is a paid Google Maps call (several, for nearby places).
+    "get_commute_times": Budget("get_commute_times", _limit("get_commute_times", 10)),
+    "get_nearby_places": Budget("get_nearby_places", _limit("get_nearby_places", 8)),
 }
 
 _NOT_ACTED_FLAGS = ("verification_required", "needs_disambiguation", "confirmation_required")

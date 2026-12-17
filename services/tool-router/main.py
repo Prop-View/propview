@@ -39,6 +39,8 @@ from tools.reschedule_appointment import (  # noqa: E402
     RescheduleAppointmentArgs,
     reschedule_appointment,
 )
+from tools.get_commute_times import GetCommuteTimesArgs, get_commute_times  # noqa: E402
+from tools.get_nearby_places import GetNearbyPlacesArgs, get_nearby_places  # noqa: E402
 from tools.get_property_details import GetPropertyDetailsArgs, get_property_details  # noqa: E402
 from tools.search_knowledge_base import SearchKnowledgeBaseArgs, search_knowledge_base  # noqa: E402
 from tools.search_properties import SearchPropertiesArgs, search_properties  # noqa: E402
@@ -54,6 +56,8 @@ TOOLS: dict[str, tuple[type[BaseModel], Any]] = {
     "search_properties": (SearchPropertiesArgs, search_properties),
     "get_property_details": (GetPropertyDetailsArgs, get_property_details),
     "search_knowledge_base": (SearchKnowledgeBaseArgs, search_knowledge_base),
+    "get_commute_times": (GetCommuteTimesArgs, get_commute_times),
+    "get_nearby_places": (GetNearbyPlacesArgs, get_nearby_places),
     "update_lead_qualification": (UpdateLeadQualificationArgs, update_lead_qualification),
     "check_calendar_slots": (CheckCalendarSlotsArgs, check_calendar_slots),
     "book_site_visit": (BookSiteVisitArgs, book_site_visit),

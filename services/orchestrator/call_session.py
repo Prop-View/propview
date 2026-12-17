@@ -100,6 +100,23 @@ IDLE_END_AFTER_PROMPT_SECONDS = float(os.environ.get("IDLE_END_AFTER_PROMPT_SECO
 INJECTION_ESCALATE_AFTER = int(os.environ.get("INJECTION_ESCALATE_AFTER", "3"))
 # PV-DISC-04
 KILL_SWITCH_POLL_SECONDS = float(os.environ.get("KILL_SWITCH_POLL_SECONDS", str(DEFAULT_POLL_SECONDS)))
+
+
+def _optional_seconds(name: str, default: str) -> float | None:
+    """A delay in seconds, or None when set to off/none/empty (feature disabled)."""
+    raw = os.environ.get(name, default).strip().lower()
+    return None if raw in {"", "off", "none", "false", "0"} else float(raw)
+
+
+# Pre-recorded filler clips. On the 2026-12-15 test call the caller heard
+# ~8 of them in 2.5 minutes -- "mm-hmm" backchannels played *while* they
+# were talking (heard as the agent interrupting) and ack_* clips before
+# replies -- and asked for them gone. Off by default; set a number of
+# seconds to bring one back. The tool-call clip stays, but only once a
+# lookup has run long enough that silence would otherwise be noticeable.
+BACKCHANNEL_DELAY_SECONDS = _optional_seconds("BACKCHANNEL_DELAY_SECONDS", "off")
+ACK_FILLER_DELAY_SECONDS = _optional_seconds("ACK_FILLER_DELAY_SECONDS", "off")
+TOOL_FILLER_DELAY_SECONDS = _optional_seconds("TOOL_FILLER_DELAY_SECONDS", "1.5")
 # PROP-501/502 -- all three unset skips the cascaded fallback entirely (a
 # session error/latency spike just ends the call, as it did before this existed).
 DEEPGRAM_API_KEY = os.environ.get("DEEPGRAM_API_KEY")
@@ -315,6 +332,10 @@ async def _run_enabled_call(room: rtc.Room, tenant_id: str, call_ended: asyncio.
             idle_end_after_prompt_seconds=IDLE_END_AFTER_PROMPT_SECONDS,
             injection_escalate_after=INJECTION_ESCALATE_AFTER,
             system_prompt_text=system_instruction,
+            backchannel_delay_seconds=BACKCHANNEL_DELAY_SECONDS,
+            ack_delay_seconds=ACK_FILLER_DELAY_SECONDS,
+            # "off" = a delay no tool call reaches (the player is cancelled when the call returns).
+            filler_delay_seconds=TOOL_FILLER_DELAY_SECONDS if TOOL_FILLER_DELAY_SECONDS is not None else 3600.0,
         )
         await orchestrator.start()
         logger.info("Orchestrator running for room %r (tenant=%r)", room.name, tenant_id)
