@@ -33,7 +33,7 @@ class FakeIdCreds:
     def refresh(self, request):
         self.refreshes += 1
         self.token = f"id-token-{self.refreshes}"
-        self.expiry = datetime.datetime.now(datetime.UTC).replace(tzinfo=None) + datetime.timedelta(
+        self.expiry = datetime.datetime.now(datetime.timezone.utc).replace(tzinfo=None) + datetime.timedelta(
             minutes=self._lifetime
         )
 
@@ -101,7 +101,7 @@ async def test_token_cached_until_near_expiry():
     assert await provider.token() == "id-token-1"
     assert creds.refreshes == 1
 
-    creds.expiry = datetime.datetime.now(datetime.UTC).replace(tzinfo=None) + datetime.timedelta(minutes=2)
+    creds.expiry = datetime.datetime.now(datetime.timezone.utc).replace(tzinfo=None) + datetime.timedelta(minutes=2)
     assert await provider.token() == "id-token-2"  # inside the 5-minute margin -> refreshed
 
 

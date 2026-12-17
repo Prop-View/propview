@@ -58,9 +58,9 @@ class GoogleIdTokenProvider:
         expiry = getattr(creds, "expiry", None)
         if expiry is None:
             return False
-        now = datetime.datetime.now(datetime.UTC).replace(tzinfo=None)
+        now = datetime.datetime.now(datetime.timezone.utc).replace(tzinfo=None)
         if expiry.tzinfo is not None:
-            expiry = expiry.astimezone(datetime.UTC).replace(tzinfo=None)
+            expiry = expiry.astimezone(datetime.timezone.utc).replace(tzinfo=None)
         return expiry - now > _ID_TOKEN_REFRESH_MARGIN
 
     async def token(self) -> str:
