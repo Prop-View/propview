@@ -68,6 +68,7 @@ jobs:
       # CLAUDE.md section 2. The migration step below overrides this with the
       # superuser URL, because migrations do need those rights.
       DATABASE_URL: postgresql://propview_app:devpassword@localhost:5432/propview_test
+      PLATFORM_DATABASE_URL: postgresql://propview_platform_admin:devpassword@localhost:5432/propview_test
       REDIS_URL: redis://localhost:6379/0
       ENCRYPTION_KEY: FG6ZzLBZnosF1kPSMHKpkDwpdPrinkzVBQ5I9CdMHEE=
       INTERNAL_SERVICE_TOKEN: ci-test-token
@@ -106,6 +107,12 @@ jobs:
           # the unprivileged propview_app role cannot do. Only this step gets
           # superuser; everything after it runs as propview_app.
           DATABASE_URL: postgresql://postgres:postgres@localhost:5432/propview_test
+      - name: Set the platform role's CI password
+        # Migration 021 creates propview_platform_admin without one, and this
+        # Postgres (unlike a local trust-auth install) requires it.
+        run: >-
+          psql postgresql://postgres:postgres@localhost:5432/propview_test -v ON_ERROR_STOP=1
+          -c "ALTER ROLE propview_platform_admin PASSWORD 'devpassword'"
       - name: Run orchestrator tests
         working-directory: services/orchestrator
         run: |
@@ -149,6 +156,11 @@ jobs:
       - name: Run db/migrations tests
         working-directory: db/migrations
         run: python -m pytest tests -q
+        env:
+          # Superuser for fixture setup only; the assertions connect as the
+          # real roles through APP_DATABASE_URL and PLATFORM_DATABASE_URL.
+          DATABASE_URL: postgresql://postgres:postgres@localhost:5432/propview_test
+          APP_DATABASE_URL: postgresql://propview_app:devpassword@localhost:5432/propview_test
       - name: Run e2e-voice checker unit tests (no Gemini key needed)
         working-directory: tests/e2e-voice
         run: python -m pytest test_scenarios.py -q
