@@ -54,7 +54,9 @@ MFA_CODE_PATTERN = r"^[0-9]{6}$"
 
 
 def _totp(secret: bytes) -> TOTP:
-    return TOTP(secret, TOTP_DIGITS, SHA1(), TOTP_STEP_SECONDS)
+    # RFC 6238 default, and the only hash most authenticator apps support. It is
+    # used inside HMAC here, where SHA-1's collision weakness does not apply.
+    return TOTP(secret, TOTP_DIGITS, SHA1(), TOTP_STEP_SECONDS)  # nosemgrep: python.cryptography.security.insecure-hash-algorithms.insecure-hash-algorithm-sha1
 
 
 def new_totp_secret() -> bytes:

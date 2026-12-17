@@ -60,10 +60,14 @@ jobs:
       - name: semgrep (explicit rulesets; no `--config auto`)
         # Rulesets are fetched from the Semgrep registry at run time.
         # --metrics=off: nothing about this repo is sent to semgrep.dev.
+        # Excluded: a Django-cursor rule that flags every asyncpg
+        # `conn.execute(sql, *args)`. Those are $1-style bind parameters, and
+        # nothing here uses Django; all 8 hits were triaged 2026-12-17.
         run: >-
           semgrep scan --metrics=off --error
           --config p/python --config p/owasp-top-ten --config p/secrets
           --config p/dockerfile --config p/terraform
+          --exclude-rule python.django.security.injection.sql.sql-injection-using-db-cursor-execute.sql-injection-db-cursor-execute
           --exclude node_modules --exclude 'dashboard/landing-page'
           services db infra dashboard/src scripts
 

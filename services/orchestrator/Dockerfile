@@ -1,6 +1,6 @@
 # PV-INFRA-01: base pinned by tag AND multi-arch index digest (resolved from
-# Docker Hub 2026-12-11). Dependabot (docker ecosystem) bumps both together.
-FROM python:3.13.13-slim-bookworm@sha256:355bfa66770995d7e9a0da4b3473b44d0cb451f6b56f5615ad9c39e3c4eca03f
+# Docker Hub 2026-12-17). Dependabot (docker ecosystem) bumps both together.
+FROM python:3.13.18-slim-bookworm@sha256:f0fa218d5b06f9b9235024fa061cde2cb141f726de52134471053d2d9b5324a3
 
 ENV PYTHONDONTWRITEBYTECODE=1 \
     PYTHONUNBUFFERED=1

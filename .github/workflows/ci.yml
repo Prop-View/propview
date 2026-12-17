@@ -226,6 +226,10 @@ jobs:
           docker build -f services/data-retention/Dockerfile -t propview-retention:ci .
           docker build -f db/migrations/Dockerfile -t propview-migrations:ci .
           docker build -f dashboard/Dockerfile -t propview-dashboard:ci .
+      - name: Import every entrypoint inside its image
+        # A build succeeds even when a sibling-service module or a pip
+        # dependency is missing; the container then dies at startup.
+        run: bash scripts/smoke_test_images.sh ci
 
   pip-audit:
     runs-on: ubuntu-latest

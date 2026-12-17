@@ -1,0 +1,10 @@
+# Triaged false positives from the first full-history scan (CI run
+# 48939341193, 2026-12-12). One fingerprint per finding, never a whole path,
+# so a real secret added to the same file is still caught.
+# SMTP_PASSWORD = "smtp-password": the name of a Secret Manager entry, not a value:
+87ba6524bb57a8cdf95aaa32ca1a7ef9bc9da275:infra/gcp/variables.tf:hashicorp-tf-password:221
+# Test fixtures: an HTTP header name, the string "qwerty123456" used to prove
+# weak passwords are rejected, and a base64 "synthetic-key-for-tests-only".
+87ba6524bb57a8cdf95aaa32ca1a7ef9bc9da275:services/tool-router/tests/_call_token_helper.py:generic-api-key:34
+87ba6524bb57a8cdf95aaa32ca1a7ef9bc9da275:services/admin-api/tests/test_mfa.py:generic-api-key:112
+87ba6524bb57a8cdf95aaa32ca1a7ef9bc9da275:tests/security/test_startup_guard.py:generic-api-key:39

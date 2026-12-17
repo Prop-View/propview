@@ -1,6 +1,6 @@
 # PV-INFRA-01: base pinned by tag AND multi-arch index digest (resolved from
-# Docker Hub 2026-12-11). Dependabot (docker ecosystem) bumps both together.
-FROM python:3.13.13-slim-bookworm@sha256:355bfa66770995d7e9a0da4b3473b44d0cb451f6b56f5615ad9c39e3c4eca03f
+# Docker Hub 2026-12-17). Dependabot (docker ecosystem) bumps both together.
+FROM python:3.13.18-slim-bookworm@sha256:f0fa218d5b06f9b9235024fa061cde2cb141f726de52134471053d2d9b5324a3
 
 ENV PYTHONDONTWRITEBYTECODE=1 \
     PYTHONUNBUFFERED=1
@@ -16,7 +16,9 @@ WORKDIR /app/services/follow-up-manager
 COPY services/follow-up-manager/requirements.lock /tmp/requirements.lock
 RUN pip install --no-cache-dir --require-hashes -r /tmp/requirements.lock
 COPY services/follow-up-manager/ ./
-COPY services/tool-router/ /app/services/tool-router/
+# followup_scan.py imports `db` from the orchestrator (not tool-router, whose
+# same-named module has a different signature).
+COPY services/orchestrator/db.py /app/services/orchestrator/db.py
 COPY services/orchestrator/tenant_registry.py /app/services/orchestrator/tenant_registry.py
 COPY services/orchestrator/tenant_settings.py /app/services/orchestrator/tenant_settings.py
 COPY services/scheduling/ /app/services/scheduling/

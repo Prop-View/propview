@@ -356,7 +356,9 @@ resource "google_sql_database_instance" "postgres" {
       private_network = data.google_compute_network.selected.id
       # PV-CRYPTO-01: reject unencrypted connections. Clients must connect
       # with sslmode=require (or verify-ca with the instance server CA).
-      ssl_mode = var.sql_ssl_mode
+      # Plaintext is refused by the variable's validation block. semgrep wants
+      # client certificates, which the app does not support yet.
+      ssl_mode = var.sql_ssl_mode # nosemgrep: terraform.gcp.security.gcp-sql-database-ssl-insecure-value-postgres-mysql.gcp-sql-database-ssl-insecure-value-postgres-mysql
     }
   }
 

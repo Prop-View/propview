@@ -57,11 +57,14 @@ def _arg(text: str, name: str) -> str:
 
 def test_spacy_model_pinned_by_version_and_hash_everywhere():
     dockerfile = (REPO / "services/orchestrator/Dockerfile").read_text(encoding="utf-8")
+    admin = (REPO / "services/admin-api/Dockerfile").read_text(encoding="utf-8")
     ci = (REPO / ".github/workflows/ci.yml").read_text(encoding="utf-8")
     assert "-m spacy download" not in dockerfile
     assert "-m spacy download" not in ci
     assert _arg(dockerfile, "SPACY_MODEL_URL") == _arg(ci, "SPACY_MODEL_URL")
     assert _arg(dockerfile, "SPACY_MODEL_SHA256") == _arg(ci, "SPACY_MODEL_SHA256")
+    assert _arg(admin, "SPACY_MODEL_URL") == _arg(ci, "SPACY_MODEL_URL")
+    assert _arg(admin, "SPACY_MODEL_SHA256") == _arg(ci, "SPACY_MODEL_SHA256")
     assert re.fullmatch(r"[0-9a-f]{64}", _arg(dockerfile, "SPACY_MODEL_SHA256"))
     assert re.search(r"en_core_web_sm-\d+\.\d+\.\d+-py3-none-any\.whl$", _arg(dockerfile, "SPACY_MODEL_URL"))
 

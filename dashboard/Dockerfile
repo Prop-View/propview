@@ -1,5 +1,5 @@
 # PV-INFRA-01: bases pinned by tag AND multi-arch index digest (resolved from
-# Docker Hub 2026-12-11). Dependabot (docker ecosystem) bumps both together.
+# Docker Hub 2026-12-17). Dependabot (docker ecosystem) bumps both together.
 FROM node:22.14.0-alpine3.21@sha256:9bef0ef1e268f60627da9ba7d7605e8831d5b56ad07487d24d1aa386336d1944 AS build
 
 WORKDIR /app
@@ -10,7 +10,7 @@ ARG VITE_API_URL=http://localhost:8001
 ENV VITE_API_URL=${VITE_API_URL}
 RUN npm run build
 
-FROM nginx:1.27.4-alpine@sha256:4ff102c5d78d254a6f0da062b3cf39eaf07f01eec0927fd21e219d0af8bc0591
+FROM nginx:1.30.9-alpine3.24@sha256:83cc137be6094da4a311e2882a048eb15d463ff06250f4c05dd611d27468bdce
 # The CSP's connect-src must name the Admin API origin the bundle was built
 # against (PV-APPSEC-01), so it is baked in here from the same build arg.
 ARG VITE_API_URL=http://localhost:8001
