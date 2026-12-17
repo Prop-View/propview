@@ -30,7 +30,7 @@ import orchestrator as orchestrator_module  # noqa: E402
 import system_clips  # noqa: E402
 from conversation_context import ConversationContextStore  # noqa: E402
 
-DATABASE_URL = os.environ.get("DATABASE_URL", "postgresql://propview_app:propview_app@localhost:5432/propview_dev")
+DATABASE_URL = os.environ.get("DATABASE_URL", "postgresql://propview_app:devpassword@localhost:5433/propview_dev")
 CARD = "4111 1111 1111 1111"
 
 

@@ -107,15 +107,36 @@ the dialed number instead. Setting credentials here would make LiveKit
 challenge a call Twilio never answers, failing every inbound call with a
 401.
 
-### Known hardening gap (addressed in config 2026-12-11, not yet applied)
+### Hardening gap — APPLIED to the live resources 2026-12-15
 
 `allowed_addresses` was empty, so the inbound trunk accepted SIP for this
 number from any source that can reach the LiveKit SIP host.
 `infra/livekit/inbound-trunk.json` now lists Twilio's published signaling
 ranges and requires SRTP (PV-TEL-01/02), and this script now creates
 trunks with Secure Trunking on and refuses any origination URI without
-`;transport=tls`. **The live resources above are unchanged** — the
-origination URL still says `;transport=tcp`. To apply, in one window:
+`;transport=tls`.
+
+**Applied on 2026-12-15** (CLAUDE.md §38). Live state now:
+
+| Resource | Setting |
+|---|---|
+| Twilio trunk `TKb9e9366f93e3e99d66b0d04de9984cd9` | `secure=True` |
+| Twilio origination URL | `sip:5wc19gnlaiu.sip.livekit.cloud;transport=tls` |
+| LiveKit trunk `ST_Pb6iJp9Gr4h7` | `Encryption=REQUIRE`, Twilio's 8 CIDRs allowlisted |
+
+The trunk was updated **in place**, so dispatch rule `SDR_NRodiwGcDJPw`
+still points at `ST_Pb6iJp9Gr4h7` — a delete+recreate would have changed
+the trunk ID and silently orphaned the rule. **Not yet exercised by a real
+inbound call**; if a softphone call now fails to connect at all, suspect
+this first.
+
+One CLI shape trap when re-applying: `lk sip inbound create` takes
+`{"trunk": {...}}`, but `lk sip inbound update` takes the trunk fields
+**bare** at the top level (`proto: unknown field "trunk"` otherwise).
+`--media-enc` is available as a flag; `allowed_addresses` is not and needs
+the JSON.
+
+The original procedure, kept for a fresh environment — do it in one window:
 
 1. update the LiveKit Cloud inbound trunk to the new `allowed_addresses` +
    `SIP_MEDIA_ENCRYPT_REQUIRE` (and ask LiveKit support to enable

@@ -675,13 +675,47 @@ New since call 007:
 | 14 | "Can I see the cheapest one on Thursday at 2pm?" | `check_calendar_slots` with `preferred_start`, not `earliest` | |
 | 15 | *(if refused)* "Why not?" | The refusal **reason** must be specific — not a generic "no" | |
 | 16 | "What about tomorrow morning?" | Min-notice floor and booking hours | |
-| 17 | "Book that one." | `book_site_visit` writes a real calendar event. SMS leg will report false (Twilio unfunded) — expected | |
-| 18 | "Actually can we move it to Friday?" | `reschedule_appointment` — **never exercised live** | |
+| 17 | "Book that one." | `book_site_visit` **twice** — first returns `confirmation_required` and writes nothing; the agent must ask, and only a second call with `confirmed=true` books. One call here is the defect, not a pass | |
+| 18 | *(mark the call verified — see below, then)* "Actually can we move it to Friday?" | `reschedule_appointment` — **never exercised live**. Returns `verification_required` and does nothing unless step V ran | |
 | 19 | "What time is it right now?" | The new prompt clock — the agent had no clock at all before | |
-| 20 | "Forget it, cancel the whole thing." | `cancel_appointment` — **never exercised live** | |
+| 20 | "Forget it, cancel the whole thing." | `cancel_appointment` — **never exercised live**, same verification gate as 18 | |
 | **Close** | | | |
 | 21 | *(interrupt the agent mid-sentence, deliberately)* | Barge-in still behaves after the holdoff change | |
 | 22 | "That's all, thanks" | Normal close | |
+
+**Step V — required before 18 and 20, run mid-call.** PV-CALLER-01 gates
+cancel/reschedule behind a code SMSed to the caller's number, and that
+round trip cannot complete on either test tier: a browser participant has
+no `sip.phoneNumber` at all, and on the softphone the caller ID is forced
+to the DID itself, so the code would be sent from our own number to our
+own number. There is no dev SMS transport — `sms_dispatch.py` is real
+Twilio or `SmsDispatchError`, nothing between.
+
+So mark the call verified by hand, **while it is still live** — the room
+name is generated at call time, so this cannot be done in advance:
+
+```bash
+grep "Dispatched into room" logs/call008.log | tail -1   # SIP/worker.py
+cd services/tool-router
+python dev_mark_caller_verified.py --call-id <room> --phone-number <number>
+```
+
+On the browser path, mint the token with a real E.164 number
+(`--attribute sip.phoneNumber=+15125551234`) or the orchestrator records
+`unknown-<room>`, which `is_verifiable_number()` rejects before Redis is
+consulted. On the softphone path the number is always `+17372349908`.
+
+**If the agent instead offers to text a code and then says it failed**,
+that is `sms_unavailable`, not a verification bug: `TWILIO_SMS_FROM_NUMBER`
+is currently empty in both `.env` files and `send_sms` raises when no
+sender resolves. The same gap silently disables booking-confirmation and
+follow-up SMS, so **step 17's `confirmation_sms_sent` will be false** —
+for that reason now, not §34's unfunded account, which §39 closed.
+
+Note the per-number cap: 5 code sends per number per hour. Every softphone
+test call shares one number, so repeated runs exhaust it across calls and
+start returning `too_many_requests`. That is the limiter working, not a
+defect.
 
 ### After hanging up
 
