@@ -37,6 +37,13 @@ password reset also require the Admin API's SMTP settings.
 - Password reset and team-invitation acceptance are available from the
   emailed links. Signing out revokes the active session through the API.
 
+- Accounts with two-factor authentication are asked for an authenticator
+  or recovery code at sign-in. Anyone can enroll from Settings; with
+  `MFA_REQUIRED_FOR_OWNERS=true` an owner must enroll before using the
+  dashboard.
+- When the API answers `reauth_required`, the dashboard asks for a code
+  (or the password, without MFA) and then retries the original request.
+
 ## Dashboard pages
 
 - **Overview, calls, and analytics** show the existing tenant-scoped
@@ -85,3 +92,8 @@ responses. The Playwright smoke test runs the real Vite dashboard and
 stubs only the Admin API boundary; it verifies the password login flow and
 that neither tenant API keys nor tenant identifiers are persisted in
 `localStorage`.
+
+**Verified 2026-12-17**: component tests 13/13 and the Playwright smoke
+test 1/1. MFA enrollment, code and recovery-code sign-in, and the re-auth
+prompt were also run once by hand-written script against the real Admin
+API and nginx images; that script is not part of the suite.

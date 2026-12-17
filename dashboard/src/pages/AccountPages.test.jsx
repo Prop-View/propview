@@ -3,12 +3,13 @@ import { cleanup, fireEvent, render, screen, waitFor } from '@testing-library/re
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { MemoryRouter } from 'react-router-dom'
 import { api, setAuth } from '../api'
-import { Login, Signup } from './AccountPages'
+import { Login, ResetPassword, Signup } from './AccountPages'
 
 vi.mock('../api', () => ({
   api: {
     login: vi.fn(),
     signup: vi.fn(),
+    resetPassword: vi.fn(),
   },
   setAuth: vi.fn(),
 }))
@@ -46,6 +47,38 @@ describe('account pages', () => {
     expect(setAuth).toHaveBeenCalledWith('sample-agency', 'session-token', user, '2030-01-01T00:00:00Z')
     expect(onLogin).toHaveBeenCalledOnce()
   })
+
+  it('asks for an authenticator code when the account has MFA', async () => {
+    const required = Object.assign(new Error('mfa_required'), { detail: 'mfa_required' })
+    api.login.mockRejectedValueOnce(required).mockResolvedValueOnce({
+      access_token: 'session-token', expires_at: '2030-01-01T00:00:00Z', user: { id: 8 }, mfa_enrollment_required: false,
+    })
+    const onLogin = vi.fn()
+    render(<MemoryRouter><Login onLogin={onLogin} /></MemoryRouter>)
+    fireEvent.change(screen.getByLabelText('Agency slug'), { target: { value: 'sample-agency' } })
+    fireEvent.change(screen.getByLabelText('Email'), { target: { value: 'owner@example.test' } })
+    fireEvent.change(screen.getByLabelText('Password'), { target: { value: 'correct horse battery' } })
+    fireEvent.click(screen.getByRole('button', { name: 'Sign In' }))
+
+    fireEvent.change(await screen.findByLabelText(/6-digit code/), { target: { value: '123456' } })
+    expect(screen.queryByRole('alert')).toBeNull()
+    fireEvent.click(screen.getByRole('button', { name: 'Verify' }))
+    await waitFor(() => expect(onLogin).toHaveBeenCalledWith({ mfaEnrollmentRequired: false }))
+    expect(api.login).toHaveBeenLastCalledWith(
+      'sample-agency', 'owner@example.test', 'correct horse battery', { mfa_code: '123456' },
+    )
+  })
+
+  it.each(['/reset-password?tenant=sample#token=abc', '/reset-password?tenant=sample&token=abc'])(
+    'reads the link token from %s', async (url) => {
+      api.resetPassword.mockResolvedValue({})
+      render(<MemoryRouter initialEntries={[url]}><ResetPassword /></MemoryRouter>)
+      fireEvent.change(screen.getByLabelText(/New password/), { target: { value: 'correct horse battery' } })
+      fireEvent.change(screen.getByLabelText('Confirm password'), { target: { value: 'correct horse battery' } })
+      fireEvent.click(screen.getByRole('button', { name: 'Reset Password' }))
+      await waitFor(() => expect(api.resetPassword).toHaveBeenCalledWith('sample', 'abc', 'correct horse battery'))
+    },
+  )
 
   it('creates an agency account and reports that email verification is required', async () => {
     api.signup.mockResolvedValue({ tenant_slug: 'sample-agency', status: 'verification_required' })

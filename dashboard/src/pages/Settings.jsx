@@ -3,6 +3,7 @@ import {
   CalendarDays,
   FileText,
   Globe,
+  KeyRound,
   Phone,
   Shield,
   Users,
@@ -11,6 +12,7 @@ import {
 } from 'lucide-react'
 import { useEffect, useState } from 'react'
 import { api, getAuth } from '../api'
+import MfaSettings from '../components/MfaSettings'
 
 const fieldClass = 'w-full px-3 py-2 rounded-lg border border-border bg-bg-card text-[13px] outline-none focus:border-accent transition-colors'
 const labelClass = 'text-[12px] text-text-secondary font-medium block mb-1.5'
@@ -166,6 +168,10 @@ export default function Settings() {
 
       <Section icon={CalendarDays} title="Google Calendar" description="Connect the agency calendar used for visit scheduling.">
         <CalendarConnection canManage={user?.role === 'owner'} />
+      </Section>
+
+      <Section icon={KeyRound} title="Two-factor authentication" description="Protect your own sign-in with a code from an authenticator app.">
+        <MfaSettings />
       </Section>
 
       {canManage && (

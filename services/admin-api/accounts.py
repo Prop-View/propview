@@ -47,9 +47,8 @@ def _dashboard_url(path: str, **params: str) -> str:
     """Account-email link. The API only ever accepts these tokens in a POST
     body. PV-AUTH-02: with ACCOUNT_LINK_TOKEN_IN_FRAGMENT=true the token is
     put in the URL fragment (#token=...), which browsers never send to a
-    server or in a Referer header. Default false because the dashboard
-    (dashboard/src/pages/AccountPages.jsx) still reads ?token= from the
-    query string; flip it once the dashboard reads the fragment."""
+    server or in a Referer header. The dashboard reads both forms since
+    2026-12-17, so this can be turned on wherever that build is deployed."""
     base = os.environ.get("DASHBOARD_BASE_URL", "http://localhost:5173").rstrip("/")
     token = params.pop("token", None)
     in_fragment = os.environ.get("ACCOUNT_LINK_TOKEN_IN_FRAGMENT", "false").strip().lower() in {"1", "true", "yes"}

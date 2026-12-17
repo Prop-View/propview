@@ -8,6 +8,18 @@ localStorage.removeItem('propview_api_key')
 localStorage.removeItem('propview_tenant_id')
 
 let authExpiredHandler = null
+let mfaEnrollmentHandler = null
+let reauthHandler = null
+let pendingReauth = null
+
+export class ApiError extends Error {
+  constructor(message, status, detail) {
+    super(message)
+    this.name = 'ApiError'
+    this.status = status
+    this.detail = detail
+  }
+}
 
 function readAuth() {
   try {
@@ -56,7 +68,52 @@ export function onAuthExpired(handler) {
   }
 }
 
-async function request(path, options = {}) {
+/** Called when the API answers 403 mfa_enrollment_required. */
+export function onMfaEnrollmentRequired(handler) {
+  mfaEnrollmentHandler = handler
+  return () => {
+    if (mfaEnrollmentHandler === handler) mfaEnrollmentHandler = null
+  }
+}
+
+/**
+ * Called when the API answers 403 reauth_required. The handler prompts the
+ * user and resolves true once they have re-authenticated, false if they cancel.
+ */
+export function onReauthRequired(handler) {
+  reauthHandler = handler
+  return () => {
+    if (reauthHandler === handler) reauthHandler = null
+  }
+}
+
+function promptForReauth() {
+  // Requests that fail together share one prompt.
+  if (!pendingReauth) {
+    pendingReauth = Promise.resolve(reauthHandler()).finally(() => { pendingReauth = null })
+  }
+  return pendingReauth
+}
+
+async function readError(res) {
+  const body = await res.text()
+  try {
+    const { detail } = JSON.parse(body)
+    if (typeof detail === 'string') return { detail, message: detail }
+    if (Array.isArray(detail)) {
+      return { detail, message: detail.map((item) => item.msg).filter(Boolean).join('; ') || `Request failed (${res.status})` }
+    }
+  } catch {
+    // Not JSON (for example a proxy error page).
+  }
+  return { detail: null, message: `Request failed (${res.status})` }
+}
+
+/**
+ * `credentialCheck` marks requests whose own credentials can be wrong (sign-in,
+ * re-authentication): a 401 there is an answer to show, not an expired session.
+ */
+async function request(path, { credentialCheck = false, isRetry = false, ...options } = {}) {
   const { sessionToken } = readAuth()
   const headers = new Headers(options.headers || {})
   if (sessionToken) headers.set('Authorization', `Bearer ${sessionToken}`)
@@ -65,17 +122,31 @@ async function request(path, options = {}) {
   }
 
   const res = await fetch(`${API_BASE}${path}`, { ...options, headers })
-  if (res.status === 401) {
-    clearAuth()
-    authExpiredHandler?.()
-    throw new Error('Your session expired. Please sign in again.')
-  }
   if (!res.ok) {
-    const body = await res.text()
-    throw new Error(`API ${res.status}: ${body}`)
+    const { detail, message } = await readError(res)
+    if (res.status === 401 && !(credentialCheck && detail !== 'Invalid credentials')) {
+      clearAuth()
+      authExpiredHandler?.()
+      throw new ApiError('Your session expired. Please sign in again.', 401, detail)
+    }
+    if (res.status === 403 && detail === 'reauth_required') {
+      if (reauthHandler && !isRetry && await promptForReauth()) {
+        return request(path, { ...options, credentialCheck, isRetry: true })
+      }
+      throw new ApiError('Confirm your identity to continue.', 403, detail)
+    }
+    if (res.status === 403 && detail === 'mfa_enrollment_required') {
+      mfaEnrollmentHandler?.()
+      throw new ApiError('Set up two-factor authentication to continue.', 403, detail)
+    }
+    throw new ApiError(message, res.status, detail)
   }
   if (res.status === 204) return null
   return res.json()
+}
+
+function authPath(path) {
+  return `/auth/${encodeURIComponent(readAuth().tenantId)}${path}`
 }
 
 function tenantPath(path) {
@@ -86,10 +157,11 @@ function tenantPath(path) {
 
 export const api = {
   health: () => request('/health'),
-  login: (tenantSlug, email, password) =>
+  login: (tenantSlug, email, password, secondFactor = {}) =>
     request('/auth/login', {
       method: 'POST',
-      body: JSON.stringify({ tenant_slug: tenantSlug, email, password }),
+      credentialCheck: true,
+      body: JSON.stringify({ tenant_slug: tenantSlug, email, password, ...secondFactor }),
     }),
   signup: (data) =>
     request('/auth/signup', {
@@ -122,8 +194,22 @@ export const api = {
       body: JSON.stringify({ token, password }),
     }),
   logout: () =>
-    request(`/auth/${encodeURIComponent(readAuth().tenantId)}/logout`, { method: 'POST' }).finally(clearAuth),
-  me: () => request(`/auth/${encodeURIComponent(readAuth().tenantId)}/me`),
+    request(authPath('/logout'), { method: 'POST' }).finally(clearAuth),
+  me: () => request(authPath('/me')),
+
+  getMfaStatus: () => request(authPath('/mfa')),
+  enrollMfa: () => request(authPath('/mfa/enroll'), { method: 'POST' }),
+  confirmMfa: (code) =>
+    request(authPath('/mfa/confirm'), { method: 'POST', body: JSON.stringify({ code }) }),
+  regenerateRecoveryCodes: () => request(authPath('/mfa/recovery-codes'), { method: 'POST' }),
+  disableMfa: () => request(authPath('/mfa/disable'), { method: 'POST' }),
+  /** `proof` is one of { password }, { mfa_code } or { recovery_code }. */
+  reauthenticate: (proof) =>
+    request(authPath('/reauthenticate'), {
+      method: 'POST',
+      credentialCheck: true,
+      body: JSON.stringify(proof),
+    }),
 
   getStats: () => request(tenantPath('/stats')),
   getBranding: () => request(tenantPath('/branding')),
@@ -133,7 +219,8 @@ export const api = {
   setSettings: (data) =>
     request(tenantPath('/settings'), { method: 'PUT', body: JSON.stringify(data) }),
   getCalendarStatus: () => request(tenantPath('/calendar/google/status')),
-  connectCalendar: () => request(tenantPath('/calendar/google/connect')),
+  // `include` lets the API set its browser-binding cookie (GOOGLE_OAUTH_BROWSER_BINDING).
+  connectCalendar: () => request(tenantPath('/calendar/google/connect'), { credentials: 'include' }),
   listTeam: () => request(tenantPath('/team')),
   inviteTeamMember: (data) =>
     request(tenantPath('/team/invitations'), { method: 'POST', body: JSON.stringify(data) }),

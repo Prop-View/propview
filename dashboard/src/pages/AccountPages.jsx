@@ -1,9 +1,17 @@
 import { AlertCircle, Building2 } from 'lucide-react'
 import { useState } from 'react'
-import { Link, useNavigate, useSearchParams } from 'react-router-dom'
+import { Link, useLocation, useNavigate, useSearchParams } from 'react-router-dom'
 import { api, setAuth } from '../api'
+import SecondFactorField, { secondFactorPayload } from '../components/SecondFactorField'
 
-function AccountFrame({ title, children }) {
+/** Emailed links carry the token in the fragment (#token=) or, for older links, the query. */
+function useLinkToken() {
+  const { hash } = useLocation()
+  const [params] = useSearchParams()
+  return new URLSearchParams(hash.replace(/^#/, '')).get('token') || params.get('token') || ''
+}
+
+export function AccountFrame({ title, children }) {
   return (
     <div className="min-h-screen bg-bg flex items-center justify-center p-4">
       <div className="w-full max-w-md">
@@ -69,6 +77,9 @@ export function Login({ onLogin }) {
   const [tenantSlug, setTenantSlug] = useState('')
   const [email, setEmail] = useState('')
   const [password, setPassword] = useState('')
+  const [needsCode, setNeedsCode] = useState(false)
+  const [useRecovery, setUseRecovery] = useState(false)
+  const [code, setCode] = useState('')
   const [error, setError] = useState('')
   const [loading, setLoading] = useState(false)
 
@@ -77,15 +88,43 @@ export function Login({ onLogin }) {
     setError('')
     setLoading(true)
     try {
-      const result = await api.login(tenantSlug.trim(), email, password)
+      const result = needsCode
+        ? await api.login(tenantSlug.trim(), email, password, secondFactorPayload(code, useRecovery))
+        : await api.login(tenantSlug.trim(), email, password)
       setAuth(tenantSlug.trim(), result.access_token, result.user, result.expires_at)
-      onLogin()
+      onLogin({ mfaEnrollmentRequired: Boolean(result.mfa_enrollment_required) })
       navigate('/', { replace: true })
     } catch (requestError) {
-      setError(requestError.message)
+      setCode('')
+      if (requestError.detail === 'mfa_required') setNeedsCode(true)
+      else setError(requestError.message)
     } finally {
       setLoading(false)
     }
+  }
+
+  if (needsCode) {
+    return (
+      <AccountFrame title="Two-factor authentication">
+        <AccountForm onSubmit={handleSubmit} error={error}>
+          <SecondFactorField code={code} onCode={setCode} useRecovery={useRecovery} onUseRecovery={setUseRecovery} />
+          <SubmitButton loading={loading}>Verify</SubmitButton>
+          <button
+            type="button"
+            className="block w-full text-center text-[12px] text-accent hover:underline"
+            onClick={() => {
+              setNeedsCode(false)
+              setUseRecovery(false)
+              setCode('')
+              setPassword('')
+              setError('')
+            }}
+          >
+            Back to sign in
+          </button>
+        </AccountForm>
+      </AccountFrame>
+    )
   }
 
   return (
@@ -156,7 +195,7 @@ export function Signup() {
 export function VerifyEmail() {
   const [params] = useSearchParams()
   const [tenant, setTenant] = useState(params.get('tenant') || '')
-  const token = params.get('token') || ''
+  const token = useLinkToken()
   const [message, setMessage] = useState('')
   const [error, setError] = useState('')
   const [loading, setLoading] = useState(false)
@@ -212,7 +251,7 @@ export function VerifyEmail() {
 function TenantTokenPasswordPage({ invitation = false }) {
   const [params] = useSearchParams()
   const tenant = params.get('tenant') || ''
-  const token = params.get('token') || ''
+  const token = useLinkToken()
   const [password, setPassword] = useState('')
   const [confirmation, setConfirmation] = useState('')
   const [error, setError] = useState('')
