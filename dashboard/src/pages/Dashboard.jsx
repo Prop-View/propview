@@ -160,7 +160,7 @@ export default function Dashboard() {
       <div className="bg-bg-card rounded-xl border border-border">
         <div className="flex items-center justify-between p-5 pb-0">
           <h2 className="text-[14px] font-semibold">Recent Calls</h2>
-          <Link
+          <Link viewTransition
             to="/calls"
             className="text-[12px] text-accent hover:text-accent-hover font-medium flex items-center gap-0.5"
           >
@@ -183,7 +183,7 @@ export default function Dashboard() {
                 {calls.map((call) => (
                   <tr key={call.call_id} className="border-b border-border-light hover:bg-bg-hover transition-colors">
                     <td className="px-5 py-3">
-                      <Link to={`/calls/${call.call_id}`} className="hover:text-accent">
+                      <Link viewTransition to={`/calls/${call.call_id}`} className="hover:text-accent">
                         <div className="font-medium">{call.caller_name || 'Unknown'}</div>
                         <div className="text-[11px] text-text-muted">{call.caller_phone || call.call_id}</div>
                       </Link>

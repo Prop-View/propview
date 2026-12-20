@@ -312,9 +312,9 @@ function homeShift(scene) {
 }
 
 export const CHAPTERS = [
-  { id: 'call', label: 'The call', title: 'A light in the window, a call on the way.' },
+  { id: 'call', label: 'The call', title: 'A buyer with a home in mind, and one question.' },
   { id: 'answer', label: 'Answered', title: 'Picked up on the first ring.' },
-  { id: 'brief', label: 'The brief', title: 'Every answer, organised as it’s spoken.' },
-  { id: 'search', label: 'The search', title: 'Your listings, narrowed to the few that fit.' },
-  { id: 'handoff', label: 'The handoff', title: 'Handed to your consultant, ready to move.' },
+  { id: 'brief', label: 'The brief', title: 'What they want, understood as they say it.' },
+  { id: 'search', label: 'The search', title: 'Hundreds of listings, narrowed to the few that fit.' },
+  { id: 'handoff', label: 'The handoff', title: 'A viewing booked, a consultant ready.' },
 ]

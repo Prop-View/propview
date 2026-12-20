@@ -58,7 +58,7 @@ function DemoLink({ className, children }) {
       {content}
     </a>
   ) : (
-    <Link to={DEMO_URL} className={className}>
+    <Link viewTransition to={DEMO_URL} className={className}>
       {content}
     </Link>
   )
@@ -91,12 +91,12 @@ function Lines({ lines }) {
 }
 
 const CAPABILITIES = [
-  ['Picks up on the first ring', 'Your agency line, answered in a calm, natural voice at any hour, including the ones your team spends at viewings.'],
-  ['Listens for the brief', 'Where, what kind of home, how many bedrooms, what budget, how soon. Drawn out of ordinary conversation, one question at a time.'],
-  ['Knows your book', 'Searches the listings you have imported while the caller is still talking, and only ever describes what is really there.'],
-  ['Weighs every lead', 'Records intent, budget, timeline and who makes the decision, then scores the lead so the serious ones surface first.'],
-  ['Puts the viewing in the diary', 'Offers open times from your connected calendar and confirms the booking by SMS, once those integrations are switched on.'],
-  ['Knows when to hand over', 'When a caller needs a person, the call goes to your agent with a summary of everything said so far.'],
+  ['Ask the way you’d ask a friend', 'No forms, no filters, no portal. A buyer calls and describes the home they want, at any hour, and a calm, natural voice picks up on the first ring.'],
+  ['Understands what they mean', 'Area, type of home, bedrooms, budget, how soon. Picked up from ordinary conversation, one question at a time, never a questionnaire.'],
+  ['Finds the homes that fit', 'Searches your listings while the buyer is still talking and narrows them to the few that match. It only ever describes what is really there.'],
+  ['Books the viewing on the spot', 'Offers open times from your connected calendar and confirms the booking by SMS, once those integrations are switched on.'],
+  ['Sends you buyers who are ready', 'Records intent, budget, timeline and who makes the decision, then scores the lead so your team calls the serious ones first.'],
+  ['A person when it matters', 'When a buyer needs a human, the call goes to your agent with a summary of everything said so far.'],
 ]
 
 // An illustrative enquiry. Each highlighted phrase maps to a field Propview really records.
@@ -117,16 +117,16 @@ const GALLERY = [
 
 
 const OUTCOMES = [
-  ['No more dead air', 'The call that lands mid-viewing or after dark still becomes a conversation.'],
-  ['Briefs you can compare', 'Every enquiry arrives with the same structured details, so priorities are obvious.'],
+  ['Search without the slog', 'Buyers skip the scrolling and the filters, and hear the homes that fit in a single call.'],
+  ['No buyer left waiting', 'The call that lands mid-viewing or after dark still ends with a real shortlist.'],
+  ['Buyers who arrive ready', 'Every enquiry comes with the same structured brief and a score, so priorities are obvious.'],
   ['Follow-up that follows up', 'Missed viewings and buyers who didn’t book can be re-contacted by SMS automatically.'],
-  ['Agents back in the room', 'Your people spend their hours with ready buyers, not on first-contact triage.'],
 ]
 
 const LOG = [
-  ['18:40', 'Mid-viewing', 'Missed'],
-  ['20:15', 'In negotiation', 'Missed'],
-  ['22:05', 'Office closed', 'Missed'],
+  ['Mon', '200 listings scrolled', 'No fit'],
+  ['Wed', 'Enquiry form sent', 'No reply'],
+  ['Fri', 'Callback promised', 'Missed'],
 ]
 
 export default function Landing() {
@@ -162,8 +162,7 @@ export default function Landing() {
             <span>Propview</span>
           </a>
           <ul className="pv-nav__links pv-nav__links--right">
-            <li className="pv-nav__status" aria-hidden="true"><span className="pv-pulse" /> Line open</li>
-            <li><Link to="/login" className="pv-link">Sign in</Link></li>
+            <li><Link viewTransition to="/login" className="pv-link">Sign in</Link></li>
             <li><DemoLink className="pv-btn pv-btn--lamp pv-btn--sm">Book a demo</DemoLink></li>
           </ul>
           <button
@@ -183,7 +182,7 @@ export default function Landing() {
               {label}
             </a>
           ))}
-          <Link to="/login" style={{ '--i': 3 }}>Sign in</Link>
+          <Link viewTransition to="/login" style={{ '--i': 3 }}>Sign in</Link>
           <DemoLink className="pv-btn pv-btn--lamp">Book a demo</DemoLink>
         </div>
       </header>
@@ -201,21 +200,20 @@ export default function Landing() {
           </div>
           <div className="pv-hero__content" data-hero-content>
             <div className="pv-hero__meta" data-rise>
-              <span>The voice of your agency</span>
-              <span className="pv-mono">Incoming · 21:47 · <em>Answered</em></span>
+              <span>Property search, by conversation</span>
             </div>
             <h1 className="pv-hero__title" data-hero-title>
-              <Lines lines={['Someone is']} />
-              <span className="pv-line"><span className="pv-line__inner"><em>always home.</em></span></span>
+              <Lines lines={['Find a home.']} />
+              <span className="pv-line"><span className="pv-line__inner"><em>Just ask.</em></span></span>
             </h1>
             <div className="pv-hero__aside">
               <p data-rise>
-                Propview answers your agency’s line at every hour, hears what each buyer is really after, and turns
-                the call into a qualified lead with a viewing in the diary.
+                No portals, no filters, no waiting for a callback. A buyer describes the home they want in their own
+                words, and Propview finds the listings that fit while they’re still on the line, then books the viewing.
               </p>
               <div className="pv-hero__ctas" data-rise>
                 <DemoLink className="pv-btn pv-btn--lamp">Book a demo</DemoLink>
-                <a href="#problem" className="pv-btn pv-btn--ghost">Hear how it works</a>
+                <a href="#problem" className="pv-btn pv-btn--ghost">See how it works</a>
               </div>
             </div>
             <a href="#problem" className="pv-scrollcue" data-rise aria-label="Scroll to the next section">
@@ -228,15 +226,15 @@ export default function Landing() {
         <section className="pv-section pv-problem" id="problem">
           <div className="pv-split">
             <div className="pv-split__text">
-              <p className="pv-index" data-reveal><span className="pv-mono">01</span> After hours</p>
+              <p className="pv-index" data-reveal>The search today</p>
               <h2 className="pv-h2" data-split>
-                Buyers call when the <em>office is dark.</em>
+                Looking for a home is <em>exhausting.</em>
               </h2>
               <p className="pv-body" data-reveal>
-                Viewings run late. Negotiations run long. The phone rings anyway, and a buyer who reaches voicemail
-                has every other agency in town to try next.
+                Endless scrolling, filters that never quite fit, enquiries that sit unanswered for days. Buyers know
+                exactly what they want. They just can’t find anyone to ask.
               </p>
-              <ol className="pv-log" data-reveal aria-label="An evening of calls">
+              <ol className="pv-log" data-reveal aria-label="A week of searching">
                 {LOG.map(([time, where, status]) => (
                   <li key={time}>
                     <span className="pv-mono">{time}</span>
@@ -250,20 +248,19 @@ export default function Landing() {
               <div className="pv-frame pv-frame--tall" data-clip>
                 <Img name="problem" sizes="(min-width: 900px) 55vw, 100vw" alt="An agency office at night, empty except for a desk lamp left on beside the phone" data-parallax />
               </div>
-              <figcaption className="pv-caption pv-mono">Line unattended <span>· 3 calls waiting</span></figcaption>
             </figure>
           </div>
         </section>
 
         {/* ───────────────────────── 3 · Introducing ───────────────────────── */}
         <section className="pv-section pv-intro pv-light" id="method">
-          <p className="pv-index pv-center" data-reveal><span className="pv-mono">02</span> Introducing Propview</p>
+          <p className="pv-index pv-center" data-reveal>Introducing Propview</p>
           <h2 className="pv-display pv-center" data-split>
-            A voice that never puts a buyer <em>on hold.</em>
+            Describe the home. <em>We’ll find it.</em>
           </h2>
           <p className="pv-manifesto" data-manifesto>
-            Propview answers on the first ring, listens like your best agent, searches what you actually have on
-            the books, and leaves every conversation better documented than it found it.
+            Propview turns a phone call into a property search. A buyer says what they want in plain words and
+            hears back the homes that actually fit, from the listings your agency really has, in seconds, not days.
           </p>
 
           <div className="pv-capabilities">
@@ -288,9 +285,9 @@ export default function Landing() {
         <section className="pv-intel" id="platform" data-intel>
           <div className="pv-intel__stage">
             <div className="pv-intel__head">
-              <p className="pv-index"><span className="pv-mono">03</span> Listening</p>
+              <p className="pv-index">Listening</p>
               <h2 className="pv-h2">
-                It hears the brief <em>inside the small talk.</em>
+                It hears what they want <em>without a single form.</em>
               </h2>
             </div>
             <div className="pv-intel__grid">
@@ -300,7 +297,7 @@ export default function Landing() {
                 </div>
               </div>
               <div className="pv-intel__talk" aria-label="An illustrative enquiry">
-                <p className="pv-tag pv-mono">Illustrative call · caller speaking</p>
+                <p className="pv-tag pv-mono">An example call</p>
                 {ENQUIRY.map((line, i) => (
                   <p key={i} className="pv-said" data-said={i}>
                     {line.said.map((part, j) =>
@@ -313,7 +310,6 @@ export default function Landing() {
                 <div className="pv-record">
                   <div className="pv-record__head">
                     <span className="pv-mono">Lead record</span>
-                    <span className="pv-record__live"><span className="pv-pulse" /> Writing</span>
                   </div>
                   <dl>
                     {ENQUIRY.flatMap((line, i) =>
@@ -343,13 +339,13 @@ export default function Landing() {
               <div className="pv-discovery__shade" aria-hidden="true" data-window-shade />
             </div>
             <div className="pv-discovery__text">
-              <p className="pv-index pv-index--center" data-window-label><span className="pv-mono">04</span> Discovery</p>
+              <p className="pv-index pv-index--center" data-window-label>Discovery</p>
               <h2 className="pv-display" data-window-title>
-                Your listings, <em>recalled mid-sentence.</em>
+                The right homes, <em>found mid-sentence.</em>
               </h2>
               <p className="pv-discovery__sub" data-window-sub>
-                By city, type, bedrooms, bathrooms and price, searched across the inventory you manage. Nothing
-                invented, nothing embellished.
+                Matched by area, type, bedrooms, bathrooms and price across the inventory you manage, so buyers hear
+                the few that fit instead of scrolling past hundreds. Nothing invented, nothing embellished.
               </p>
             </div>
           </div>
@@ -385,13 +381,13 @@ export default function Landing() {
         {/* ───────────────────────── 7 · Dashboard ───────────────────────── */}
         <section className="pv-section pv-product" data-product>
           <div className="pv-product__head">
-            <p className="pv-index" data-reveal><span className="pv-mono">06</span> The dashboard</p>
+            <p className="pv-index" data-reveal>The dashboard</p>
             <h2 className="pv-display" data-split>
               Every call, <em>on the record.</em>
             </h2>
             <p className="pv-body" data-reveal>
-              Nothing said on the line is lost. Each conversation lands in your dashboard, transcribed, scored and
-              ready for the agent who picks it up.
+              Every search a buyer makes by voice lands in your dashboard: what they asked for, the homes they heard,
+              the viewing they booked. Transcribed, scored and ready for the agent who picks it up.
             </p>
           </div>
           <div className="pv-product__stage">
@@ -422,9 +418,9 @@ export default function Landing() {
         <section className="pv-section pv-outcome pv-light" id="outcomes">
           <div className="pv-outcome__grid">
             <div className="pv-outcome__head">
-              <p className="pv-index" data-reveal><span className="pv-mono">07</span> What changes</p>
+              <p className="pv-index" data-reveal>What changes</p>
               <h2 className="pv-h2" data-split>
-                Every enquiry, <em>given its due.</em>
+                Easier for buyers. <em>Faster for you.</em>
               </h2>
               <div className="pv-frame pv-frame--portrait" data-clip>
                 <Img name="facade" sizes="(min-width: 900px) 30vw, 100vw" alt="An apartment façade at dusk, some windows lit and some dark" data-parallax />
@@ -453,14 +449,14 @@ export default function Landing() {
             <div className="pv-cta__shade" aria-hidden="true" />
           </div>
           <div className="pv-cta__content">
-            <p className="pv-index" data-reveal><span className="pv-pulse" /> Line open</p>
+            <p className="pv-index" data-reveal>Get started</p>
             <h2 className="pv-display pv-cta__title" data-split>
-              Leave the <em>light on.</em>
+              Finding a home, <em>made easy.</em>
             </h2>
-            <p data-reveal>Give your agency a voice that is there for every call. We’ll let you hear it for yourself.</p>
+            <p data-reveal>Give your buyers the simplest way to find their next home: just ask. We’ll let you hear it for yourself.</p>
             <div className="pv-hero__ctas" data-reveal>
               <DemoLink className="pv-btn pv-btn--lamp">Book a demo</DemoLink>
-              <Link to="/signup" className="pv-btn pv-btn--ghost">Talk to us</Link>
+              <Link viewTransition to="/signup" className="pv-btn pv-btn--ghost">Talk to us</Link>
             </div>
           </div>
         </section>
@@ -470,7 +466,7 @@ export default function Landing() {
         <div className="pv-footer__grid">
           <div className="pv-footer__brand">
             <span className="pv-wordmark pv-wordmark--footer"><Mark size={28} /><span>Propview</span></span>
-            <p>The voice of your agency, at every hour.</p>
+            <p>Finding a home, as easy as asking.</p>
           </div>
           <div>
             <h4 className="pv-mono">Explore</h4>
@@ -480,8 +476,8 @@ export default function Landing() {
           </div>
           <div>
             <h4 className="pv-mono">Agencies</h4>
-            <Link to="/login">Sign in</Link>
-            <Link to="/signup">Open an account</Link>
+            <Link viewTransition to="/login">Sign in</Link>
+            <Link viewTransition to="/signup">Open an account</Link>
             <DemoLink className="pv-footer__demo">Book a demo</DemoLink>
           </div>
           <div>
@@ -493,7 +489,7 @@ export default function Landing() {
           <span>© {YEAR} Propview</span>
           <a href="#top" className="pv-link">Back to the top ↑</a>
         </div>
-        <p className="pv-footer__mega" aria-hidden="true">Someone is <em>always home.</em></p>
+        <p className="pv-footer__mega" aria-hidden="true">Find a home. <em>Just ask.</em></p>
       </footer>
     </div>
   )

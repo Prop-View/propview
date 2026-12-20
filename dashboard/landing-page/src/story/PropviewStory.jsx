@@ -155,8 +155,8 @@ export default function PropviewStory() {
       <div className="pv-story__pin" data-story-pin>
         <header className="pv-story__bar">
           <div className="pv-story__head">
-            <p className="pv-index"><span className="pv-mono">05</span> First ring to front door</p>
-            <h2 id="pv-story-title" className="pv-story__title">One call, <em>start to finish.</em></h2>
+            <p className="pv-index">From call to viewing</p>
+            <h2 id="pv-story-title" className="pv-story__title">From one question <em>to the front door.</em></h2>
           </div>
           <div className="pv-story__captions" aria-live="polite">
             {CHAPTERS.map((c, i) => (
@@ -173,7 +173,7 @@ export default function PropviewStory() {
           <SceneRoom />
           <SceneDistrict />
           <SceneHandoff />
-          <p className="pv-story__note pv-mono">Illustrative demonstration · people, places and listings are examples</p>
+          <p className="pv-story__note pv-mono">An example: the people, places and listings are made up</p>
           <button type="button" className="pv-story__replay" data-story-replay>
             <svg viewBox="0 0 16 16" width="14" height="14" aria-hidden="true"><path d="M3 8a5 5 0 1 0 1.5-3.5M3 2.5V5h2.5" fill="none" stroke="currentColor" strokeWidth="1.5" strokeLinecap="round" /></svg>
             Watch again

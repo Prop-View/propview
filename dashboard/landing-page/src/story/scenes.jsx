@@ -225,7 +225,7 @@ export function SceneRoom() {
         <Actor name="caller">
           <Buyer />
         </Actor>
-        <span className="pv-porthole__tag pv-mono">On the line · Meera</span>
+        <span className="pv-porthole__tag pv-mono">Meera, buyer</span>
       </div>
 
       <Actor name="agent" className="pv-float">
@@ -233,7 +233,7 @@ export function SceneRoom() {
       </Actor>
 
       <span className="pv-connected pv-mono" data-connected>
-        <span className="pv-pulse" /> Connected · answered first ring
+        Answered on the first ring
       </span>
 
       <Bubble who="buyer" id="hello">Hi, I’m interested in a property I saw.</Bubble>
@@ -264,7 +264,7 @@ export function SceneRoom() {
           ))}
         </ul>
         <div className="pv-brief__stamp" data-stamp>
-          <span className="pv-pulse" /> Priority · Hot
+          Priority: hot
         </div>
       </div>
     </div>
@@ -341,7 +341,7 @@ export function SceneDistrict() {
               <Windows x={28 + i * 6} y={26 - i * 4} cols={3} rows={3} w={7} h={9} gx={6} gy={6} lit={[0, 2, 4, 5, 7]} />
               <rect y="66" width="120" height="4" fill="#2a3858" />
             </svg>
-            <span className="pv-preview__tag pv-mono">Illustrative · Option {m.toUpperCase()}</span>
+            <span className="pv-preview__tag pv-mono">Option {m.toUpperCase()}</span>
             <strong>3 bedrooms · Gachibowli</strong>
             <span className="pv-preview__fit">{['Within budget', 'Within budget · ready to move', 'Within budget'][i]}</span>
           </article>
@@ -417,9 +417,9 @@ export function SceneHandoff() {
 
       <div className="pv-finale" data-finale>
         <p className="pv-finale__line">
-          Every enquiry understood.
+          Every buyer understood.
           <br />
-          <em>Every opportunity moving forward.</em>
+          <em>Every search made shorter.</em>
         </p>
       </div>
     </div>
