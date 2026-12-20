@@ -34,6 +34,22 @@ function Section({ icon: Icon, title, description, children }) {
   )
 }
 
+const TEMPLATE_KINDS = [
+  ['visit_confirmation', 'Viewing confirmation'],
+  ['no_show', 'Missed viewing'],
+  ['nurture', 'Still looking (marketing)'],
+]
+
+/** Drops empty SIDs: the API accepts only real ones. */
+function cleanTemplates(templates) {
+  const out = {}
+  for (const [kind, byLanguage] of Object.entries(templates || {})) {
+    const kept = Object.fromEntries(Object.entries(byLanguage || {}).filter(([, sid]) => sid))
+    if (Object.keys(kept).length) out[kind] = kept
+  }
+  return out
+}
+
 function Field({ label, value, onChange, type = 'text', ...props }) {
   return (
     <label>
@@ -91,6 +107,11 @@ export default function Settings() {
           business_hours_end_hour: settings.business_hours_end_hour === '' ? null : Number(settings.business_hours_end_hour),
           voice_name: settings.voice_name || null,
           greeting: settings.greeting || null,
+          call_language: settings.call_language,
+          market: settings.market,
+          brokerage_licence_number: settings.brokerage_licence_number?.trim() || null,
+          follow_up_channel: settings.follow_up_channel || 'sms',
+          whatsapp_templates: cleanTemplates(settings.whatsapp_templates),
         }),
       ])
       setMessage('Settings saved.')
@@ -140,8 +161,46 @@ export default function Settings() {
                 {['Kore', 'Puck', 'Sulafat', 'Leda', 'Charon', 'Achird'].map((voice) => <option key={voice} value={voice}>{voice}</option>)}
               </select>
             </label>
-            <Field label="Greeting" value={settings?.greeting || ''} onChange={(value) => updateSetting('greeting', value)} maxLength={500} disabled={!canManage} />
+            <Field label="Greeting" value={settings?.greeting || ''} onChange={(value) => updateSetting('greeting', value)} maxLength={500} disabled={!canManage} dir="auto" />
+            <label>
+              <span className={labelClass}>Call language</span>
+              <select disabled={!canManage} className={fieldClass} value={settings?.call_language || 'en'} onChange={(event) => updateSetting('call_language', event.target.value)}>
+                <option value="en">English</option>
+                <option value="ar">Arabic and English</option>
+              </select>
+            </label>
+            <label>
+              <span className={labelClass}>Market</span>
+              <select disabled={!canManage} className={fieldClass} value={settings?.market || 'US'} onChange={(event) => updateSetting('market', event.target.value)}>
+                <option value="US">United States (USD)</option>
+                <option value="AE">United Arab Emirates (AED)</option>
+              </select>
+            </label>
           </div>
+          {settings?.call_language === 'ar' && (
+            <p className="text-[12px] text-text-muted mt-3">
+              The agent opens in Arabic, then follows the caller between Arabic and English. Text messages are sent in both.
+            </p>
+          )}
+          {settings?.market === 'AE' && (
+            <>
+              <p className="text-[12px] text-text-muted mt-3">
+                Enter listing prices and service charges in dirhams. Existing figures are not converted.
+              </p>
+              <div className="grid sm:grid-cols-2 gap-4 mt-4">
+                <Field
+                  label="Brokerage licence number (RERA ORN)"
+                  value={settings?.brokerage_licence_number || ''}
+                  onChange={(value) => updateSetting('brokerage_licence_number', value)}
+                  pattern="[A-Za-z0-9][A-Za-z0-9/\-]{0,39}"
+                  disabled={!canManage}
+                />
+              </div>
+              <p className="text-[12px] text-text-muted mt-2">
+                Shown next to your agency name on every follow-up message, and given to callers who ask for it.
+              </p>
+            </>
+          )}
         </Section>
 
         <Section icon={Globe} title="Business hours & time zone" description="Used for local scheduling and call handling.">
@@ -158,6 +217,38 @@ export default function Settings() {
             <Field label="SMS sender number" value={settings?.sms_sender_number || ''} onChange={(value) => updateSetting('sms_sender_number', value)} placeholder="+15125550125" disabled={!canManage} />
             <Field label="WhatsApp sender number" value={settings?.whatsapp_sender_number || ''} onChange={(value) => updateSetting('whatsapp_sender_number', value)} placeholder="+15125550126" disabled={!canManage} />
           </div>
+          <div className="grid sm:grid-cols-3 gap-4 mt-4">
+            <label>
+              <span className={labelClass}>Follow-up channel</span>
+              <select disabled={!canManage} className={fieldClass} value={settings?.follow_up_channel || 'sms'} onChange={(event) => updateSetting('follow_up_channel', event.target.value)}>
+                <option value="sms">SMS</option>
+                <option value="whatsapp">WhatsApp, SMS when a template is missing</option>
+              </select>
+            </label>
+          </div>
+          {settings?.follow_up_channel === 'whatsapp' && (
+            <div className="mt-4">
+              <p className="text-[12px] text-text-muted mb-3">
+                Twilio Content SIDs (HX…) of your Meta-approved templates. A phone call does not open WhatsApp's reply window, so every message sent after a call must be an approved template.
+              </p>
+              <div className="grid sm:grid-cols-2 gap-4">
+                {TEMPLATE_KINDS.flatMap(([kind, label]) => ['en', 'ar'].map((language) => (
+                  <Field
+                    key={`${kind}-${language}`}
+                    label={`${label} (${language === 'en' ? 'English' : 'Arabic'})`}
+                    value={settings?.whatsapp_templates?.[kind]?.[language] || ''}
+                    onChange={(value) => updateSetting('whatsapp_templates', {
+                      ...settings.whatsapp_templates,
+                      [kind]: { ...settings.whatsapp_templates?.[kind], [language]: value.trim() },
+                    })}
+                    pattern="HX[0-9a-f]{32}"
+                    placeholder="HX…"
+                    disabled={!canManage}
+                  />
+                )))}
+              </div>
+            </div>
+          )}
         </Section>
 
         <div className="flex items-center justify-between">

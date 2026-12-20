@@ -93,6 +93,31 @@ Running the full current 13-scenario suite (or scaling to the plan's full 50)
 on every commit is a real operational cost/time tradeoff for whoever
 wires this into CI — each live run above took real Gemini API calls.
 
+## Arabic / UAE scenarios (2026-12-17 to 12-18)
+
+Seven `ar_*` scenarios against real Gemini (`gemini-3.1-flash-live-preview`)
+and a real Tool Router: apply `uae_seed.sql`, then
+`python run_scenarios.py ar_`. Last full run: **6/7**. The transcripts are
+printed because reading them found what the first checks missed:
+
+- "No villas in Dubai" while one was listed: UAE listings hold the community
+  in `city`. Search now also matches the emirate, for the `AE` market only.
+- "Virtual assistant" in Arabic without saying AI; the English default
+  greeting inside an Arabic turn; "yes, we have villas" before searching.
+  Fixed in the prompt.
+
+`ae_1_off_plan` and `ae_2_marketing_consent` (2026-12-20, English on a UAE
+agency) need the off-plan rows in `uae_seed.sql`. Their first live run was
+invalid: `run_scenarios.py` did not load `CALL_TOKEN_PRIVATE_KEY`, so every
+tool call failed before reaching the Tool Router. It now loads
+`services/orchestrator/.env`. The re-run hit the free-tier Gemini quota, so
+both are still to be run.
+
+Still open: a caller who opens in a third language (French) is told "Arabic
+or English" only some of the time (2 of 3 runs with the current rule); the
+other time the agent simply answered in Arabic. One run also put the text of
+a tool call into the agent's transcript. `gemini-3.8-live` was not tried.
+
 ## Definition of Done (from Sprint Plan)
 
 - [x] Automated interruption-scenario voice testing (PROP-207) — the

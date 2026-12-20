@@ -245,6 +245,17 @@ export const api = {
     const qs = new URLSearchParams(params).toString()
     return request(tenantPath(`/properties${qs ? `?${qs}` : ''}`))
   },
+  // Off-plan projects (migration 024).
+  listProjects: () => request(tenantPath('/projects')),
+  createProject: (data) =>
+    request(tenantPath('/projects'), { method: 'POST', body: JSON.stringify(data) }),
+  updateProject: (projectId, data) =>
+    request(tenantPath(`/projects/${encodeURIComponent(projectId)}`), {
+      method: 'PATCH',
+      body: JSON.stringify(data),
+    }),
+  deleteProject: (projectId) =>
+    request(tenantPath(`/projects/${encodeURIComponent(projectId)}`), { method: 'DELETE' }),
   listLeads: (params = {}) => {
     const qs = new URLSearchParams(params).toString()
     return request(tenantPath(`/leads${qs ? `?${qs}` : ''}`))

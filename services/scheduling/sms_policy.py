@@ -79,3 +79,23 @@ async def marketing_sms_allowed(connection: asyncpg.Connection, tenant_id: str, 
 
 async def transactional_sms_allowed(connection: asyncpg.Connection, tenant_id: str, contact_id: int) -> bool:
     return await latest_marketing_consent(connection, tenant_id, contact_id) is not False
+
+
+# UAE (market AE): Cabinet Resolution 56/2024 limits marketing contact to
+# 09:00-18:00 and covers marketing SMS and messages "through social media
+# applications". Read from secondary sources only -- the official text was
+# not retrievable on 2026-12-20; see docs/uae/UAE_LAUNCH.md. The nurture
+# message is marketing; a booking confirmation and the no-show re-contact
+# are treated as service messages and keep the general window above.
+AE_MARKETING_START = time(9, 0)
+AE_MARKETING_END = time(18, 0)
+
+
+def within_marketing_hours(now: datetime, time_zone: str, market: str = "US") -> bool:
+    """The window for a marketing (nurture) message in `market`."""
+    if market != "AE":
+        return within_sending_hours(now, time_zone)
+    if now.tzinfo is None:
+        raise ValueError("now must be timezone-aware")
+    local = now.astimezone(ZoneInfo(time_zone)).time()
+    return AE_MARKETING_START <= local < AE_MARKETING_END

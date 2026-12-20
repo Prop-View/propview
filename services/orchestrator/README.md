@@ -552,6 +552,23 @@ as soon as a working key exists. None of the clips names the agency:
 names are per-tenant and a recording cannot carry one safely; the agent's
 own greeting, which follows immediately, names it.
 
+### Arabic calls (2026-12-17)
+
+With `call_language = 'ar'` the opening notice plays in Arabic, then
+English, and the consent record stores both versions. If either recording is
+missing, neither plays and none is recorded. Other recordings and fillers
+(`system_audio/ar/`, `filler_audio/ar/`) follow the language of the caller's
+last sentence of two or more words. Gemini gets no language code on these
+calls, because a code pins one language; the prompt limits it to the two.
+
+    python -u generate_system_clips.py --voice Kore --language ar
+    python -u generate_system_clips.py --language ar --verify   # wording check only
+    python -u generate_filler_clips.py --voice Kore --language ar
+
+On the cascaded fallback, Deepgram's Arabic model is single-language, so
+English speech on an Arabic call is transcribed poorly there. No vendor
+account was available to test it.
+
 ### PV-DISC-01: opening disclosure and consent log
 
 - On the first caller audio track the orchestrator plays
@@ -826,3 +843,5 @@ Tests: `../compliance/tests/test_output_guardrail.py` (25), `tests/test_caller_g
       guardrail clips heard on a real SIP call.
 - [ ] Voicemail/callback capture when no broker is configured or after
       hours (PV-DISC-03 remainder).
+- [ ] Arabic call heard end to end on real audio (so far: text-driven Gemini
+      runs and unit tests only), with recordings checked by a native speaker.

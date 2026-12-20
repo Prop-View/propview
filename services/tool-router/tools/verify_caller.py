@@ -19,7 +19,7 @@ from tools._caller_verification import check_code, issue_code
 from tools._tenant_settings import get_tenant_operational_settings
 
 sys.path.append(str(Path(__file__).resolve().parent.parent.parent / "scheduling"))  # append, not insert(0) -- see _calendar_context.py
-from sms_dispatch import SmsDispatchError, send_sms  # noqa: E402
+from sms_dispatch import SmsDispatchError, build_verification_sms, send_sms  # noqa: E402
 from usage_metering import record_usage_event  # noqa: E402
 
 
@@ -41,13 +41,6 @@ class ConfirmVerificationCodeArgs(BaseModel):
     )
 
 
-def build_verification_sms(agency_name: str, code: str) -> str:
-    return (
-        f"{agency_name}: your verification code is {code}. It expires in 10 minutes. "
-        "If you didn't just call us, ignore this message."
-    )
-
-
 async def send_verification_code(
     connection: asyncpg.Connection,
     args: SendVerificationCodeArgs,
@@ -65,7 +58,7 @@ async def send_verification_code(
     try:
         message_sid = await send_sms(
             caller_phone_number,
-            build_verification_sms(settings.agency_name, issued.code),
+            build_verification_sms(settings.agency_name, issued.code, settings.call_language),
             from_number=settings.sms_sender_number,
         )
     except SmsDispatchError:

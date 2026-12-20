@@ -17,6 +17,7 @@ import asyncpg
 from pydantic import BaseModel, ConfigDict, Field
 
 from db import record_to_dict
+from tools._projects import PROJECT_COLUMNS, PROJECT_JOIN, attach_project, screen_permit
 from tools._untrusted_content import MAX_LOCALITY_NOTE_CHARS, ScreenReport, screen_listing, screen_text
 
 # Returns {"results": [...], "result_count": N}, plus "available_inventory"
@@ -33,6 +34,9 @@ from tools._untrusted_content import MAX_LOCALITY_NOTE_CHARS, ScreenReport, scre
 # of that type exists is the empty-result payload's job.
 PropertyType = Literal["house", "condo", "townhouse", "land", "commercial"]
 PropertyStatus = Literal["active", "pending", "sold", "off_market"]
+# Migration 024. Off-plan: sold by a developer before or during
+# construction, handed over later, paid for in milestones.
+CompletionStatus = Literal["ready", "off_plan"]
 
 
 class SearchPropertiesArgs(BaseModel):
@@ -48,6 +52,18 @@ class SearchPropertiesArgs(BaseModel):
     min_price: float | None = Field(None, ge=0, le=1_000_000_000)
     max_price: float | None = Field(None, ge=0, le=1_000_000_000)
     status: PropertyStatus = "active"
+    completion_status: CompletionStatus | None = Field(
+        None,
+        description="'ready' for a finished home available now, 'off_plan' for one bought from the "
+        "developer before or during construction. Leave out when the caller has not said.",
+    )
+    handover_by_year: int | None = Field(
+        None,
+        ge=2000,
+        le=2100,
+        description="Off-plan only: the latest year the caller will accept for handover. "
+        "Listings with no handover estimate are left out when this is set.",
+    )
     limit: int = Field(10, ge=1, le=50)
 
 
@@ -65,7 +81,7 @@ async def _available_inventory(connection: asyncpg.Connection, tenant_id: str) -
     """
     rows = await connection.fetch(
         """
-        SELECT property_type, city
+        SELECT property_type, city, completion_status
         FROM properties
         WHERE tenant_id = $1 AND status = 'active'
         """,
@@ -74,6 +90,9 @@ async def _available_inventory(connection: asyncpg.Connection, tenant_id: str) -
     return {
         "property_types": sorted({r["property_type"] for r in rows if r["property_type"]}),
         "cities": sorted({r["city"] for r in rows if r["city"]}),
+        # A caller asking for off-plan at an agency that only lists ready
+        # homes (or the reverse) is a dead end the agent should name.
+        "completion_statuses": sorted({r["completion_status"] for r in rows if r["completion_status"]}),
     }
 
 
@@ -101,7 +120,7 @@ async def _locality_note(connection: asyncpg.Connection, tenant_id: str, city: s
 
 
 async def search_properties(connection: asyncpg.Connection, args: SearchPropertiesArgs, *, tenant_id: str) -> dict:
-    conditions = ["tenant_id = $1", "status = $2"]
+    conditions = ["p.tenant_id = $1", "p.status = $2"]
     params: list = [tenant_id, args.status]
 
     def add(condition_column_expr: str, value) -> None:
@@ -109,33 +128,59 @@ async def search_properties(connection: asyncpg.Connection, args: SearchProperti
         conditions.append(f"{condition_column_expr} ${len(params)}")
 
     if args.city:
-        add("city ILIKE", args.city)
+        # UAE listings carry the community in `city` ("Dubai Hills") and the
+        # emirate in `state` ("Dubai"), and callers ask for either. Without
+        # this the agent told a caller there were no villas in Dubai while
+        # one was listed in Dubai Hills (live run, 2026-12-17). Only for that
+        # market: in the US it would make "New York" match the whole state.
+        params.append(args.city)
+        conditions.append(
+            f"(p.city ILIKE ${len(params)} OR (p.state ILIKE ${len(params)} AND EXISTS ("
+            "SELECT 1 FROM tenant_settings ts WHERE ts.tenant_id = $1 AND ts.market = 'AE')))"
+        )
     if args.property_type:
-        add("property_type =", args.property_type)
+        add("p.property_type =", args.property_type)
     if args.min_beds is not None:
-        add("beds >=", args.min_beds)
+        add("p.beds >=", args.min_beds)
     if args.max_beds is not None:
-        add("beds <=", args.max_beds)
+        add("p.beds <=", args.max_beds)
     if args.min_baths is not None:
-        add("baths >=", args.min_baths)
+        add("p.baths >=", args.min_baths)
     if args.min_price is not None:
-        add("price >=", args.min_price)
+        add("p.price >=", args.min_price)
     if args.max_price is not None:
-        add("price <=", args.max_price)
+        add("p.price <=", args.max_price)
+    if args.completion_status:
+        add("p.completion_status =", args.completion_status)
+    if args.handover_by_year is not None:
+        # Handover by the end of that year. A ready home is already handed
+        # over, so it satisfies any deadline; an off-plan unit with no
+        # estimate does not, because nothing says it will make it.
+        params.append(args.handover_by_year)
+        conditions.append(
+            f"(p.completion_status = 'ready' OR "
+            f"(pr.expected_handover IS NOT NULL AND EXTRACT(YEAR FROM pr.expected_handover) <= ${len(params)}))"
+        )
 
     params.append(args.limit)
     query = f"""
-        SELECT id, address, city, state, property_type, beds, baths, sqft, price, hoa_fee, amenities
-        FROM properties
+        SELECT p.id, p.address, p.city, p.state, p.property_type, p.beds, p.baths, p.sqft,
+               p.price, p.hoa_fee, p.amenities, p.completion_status, p.advertising_permit,
+               {PROJECT_COLUMNS}
+        FROM properties p
+        {PROJECT_JOIN}
         WHERE {' AND '.join(conditions)}
-        ORDER BY price ASC
+        ORDER BY p.price ASC
         LIMIT ${len(params)}
     """
 
     rows = await connection.fetch(query, *params)
     # PV-AI-02: amenities/address are typed in by people outside the call.
     report = ScreenReport(tool="search_properties", tenant_id=tenant_id)
-    results = [screen_listing(record_to_dict(row), report) for row in rows]
+    results = [
+        attach_project(screen_permit(screen_listing(record_to_dict(row), report), report), report)
+        for row in rows
+    ]
     payload: dict = {"results": results, "result_count": len(results)}
     if not results:
         # Give the model something to redirect with instead of apologising.

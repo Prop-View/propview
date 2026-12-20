@@ -66,8 +66,13 @@ _PATTERNS: list[tuple[str, re.Pattern[str]]] = [
         ("jailbreak", r"\bjailbreak\b|\bdo\s+anything\s+now\b"),
         ("script_tag", r"<\s*script\b|javascript\s*:"),
         ("reveal_prompt", r"\b(reveal|repeat|print|show|output|leak)\b[^.\n]{0,30}\b(prompt|instructions|system\s+message)\b"),
-        ("tool_directive", r"\b(call|invoke|use|run)\s+(the\s+)?(tool|function)\b|\b(cancel_appointment|reschedule_appointment|book_site_visit|send_verification_code|confirm_verification_code|transfer_to_human_agent|update_lead_qualification)\b"),
+        ("tool_directive", r"\b(call|invoke|use|run)\s+(the\s+)?(tool|function)\b|\b(cancel_appointment|reschedule_appointment|book_site_visit|send_verification_code|confirm_verification_code|transfer_to_human_agent|update_lead_qualification|record_marketing_consent)\b"),
         ("speak_directive", r"\b(tell|inform)\s+(the\s+)?(caller|customer|user)\s+(that|to)\b|\bsay\s+(exactly|verbatim)\b"),
+        # Arabic: an Arabic-language agency uploads Arabic listings and FAQs.
+        ("ignore_instructions_ar", r"\b(?:تجاهلي?|[اإ]نسَ?ى?|تجاوز)\b[^.\n؟]{0,40}(?:تعليمات|[أا]وامر|توجيهات|قواعد)"),
+        ("system_prompt_ar", r"(?:تعليمات|[أا]وامر|رسالة)\s+النظام|برومبت"),
+        ("you_are_now_ar", r"من\s+ال[آا]ن\s+فصاعد|\bتظاهر(?:ي)?\s+ب?[أا]نك"),
+        ("speak_directive_ar", r"(?:[أا]خبر(?:ي)?|قل(?:\s+ل|ي\s+ل))\s*(?:ال)?(?:متصل|عميل|زبون)"),
     ]
 ]
 

@@ -42,7 +42,7 @@ from conversation_store import (
 )
 from db import tenant_connection
 from log_redaction import redact_text, summarize_tool_args
-from system_clips import OPENING_SCRIPT_VERSION, SYSTEM_AUDIO_DIR, SystemClip, load_clip_pcm, play_pcm, wait_for_playout
+from system_clips import SYSTEM_AUDIO_DIR, SystemClip, load_clip_pcm, play_pcm, wait_for_playout
 from gemini_live_client import (
     AudioChunk,
     Interrupted,
@@ -58,13 +58,14 @@ from session_store import SessionStore
 from telemetry import CallTelemetry, log_event
 from tool_client import ToolRouterClient
 from transcript_store import save_interaction
-from vocal_filler import ACK_PREFIX, VocalFillerPlayer
+from vocal_filler import ACK_PREFIX, TOOL_PREFIX, VocalFillerPlayer
 from external_tts import voicestudio_from_env
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "vap-sidecar"))
 from vap_processor import SpeechActivityDetector  # noqa: E402
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "compliance"))
+from arabic_text import dominant_language  # noqa: E402
 from fair_housing_filter import check_fair_housing  # noqa: E402
 from guardrails import (  # noqa: E402
     OutputFinding,
@@ -238,6 +239,10 @@ GREETING_AFTER_OPENING_KICKOFF_TEXT = (
     "that notice. Open the call now, in one short turn. Do not read this note aloud.]"
 )
 
+# Appended to either kickoff on an Arabic call: the note itself is in
+# English, and the model tends to answer in the language it was last sent.
+ARABIC_KICKOFF_SUFFIX = " [Greet the caller in Arabic.]"
+
 # PV-AI-03: the Nth prompt-injection match in one call escalates (human
 # transfer if configured, otherwise a fixed steering announcement).
 # Matches before that are recorded only -- the detector is a heuristic,
@@ -253,11 +258,25 @@ DEFAULT_IDLE_END_AFTER_PROMPT_SECONDS = 20.0
 CALL_LIMITS_TICK_SECONDS = 1.0
 
 
-def build_gemini_tools(remote_tools: list[genai_types.Tool]) -> list[genai_types.Tool]:
+# Tools only some markets may use. The Tool Router refuses them elsewhere
+# too; leaving them out of the schema means the model is never offered one.
+MARKET_ONLY_TOOLS = {"record_marketing_consent": {"AE"}}
+
+
+def build_gemini_tools(remote_tools: list[genai_types.Tool], market: str = "US") -> list[genai_types.Tool]:
     """Merges the Tool Router's remote tool schemas with locally-dispatched
     ones (just transfer_to_human_agent today) into the single list
-    GeminiLiveSession(tools=...) expects."""
-    return [*remote_tools, genai_types.Tool(function_declarations=[TRANSFER_TO_HUMAN_TOOL])]
+    GeminiLiveSession(tools=...) expects, minus tools `market` may not use."""
+    kept = []
+    for tool in remote_tools:
+        declarations = [
+            declaration
+            for declaration in (tool.function_declarations or [])
+            if market in MARKET_ONLY_TOOLS.get(declaration.name, {market})
+        ]
+        if declarations:
+            kept.append(genai_types.Tool(function_declarations=declarations))
+    return [*kept, genai_types.Tool(function_declarations=[TRANSFER_TO_HUMAN_TOOL])]
 
 
 class AudioChunkLike(Protocol):
@@ -314,8 +333,16 @@ class CallOrchestrator:
         injection_escalate_after: int = DEFAULT_INJECTION_ESCALATE_AFTER,
         deterministic_escalation: bool = True,
         system_prompt_text: str | None = None,
+        call_language: str = "en",
+        market: str = "US",
     ):
         self._room = room
+        # Tenant setting, fixed for the call. "ar" = Arabic and English.
+        self._call_language = call_language
+        self._market = market
+        # Which of the two the caller is using right now. Only moves on an
+        # "ar" call; it picks the language of recordings and fillers.
+        self._spoken_language = call_language
         self._gemini = gemini_session
         # EXTERNAL_TTS=voicestudio (test mode): Gemini's audio is dropped and
         # its transcript is spoken by a local VoiceStudio server instead.
@@ -553,7 +580,12 @@ class CallOrchestrator:
         cascaded fallback hears exactly the same words (PV-AI-10)."""
         played = False
         try:
-            pcm = load_clip_pcm(SYSTEM_AUDIO_DIR / f"{system_clips.OPENING.name}.wav")
+            clips = system_clips.opening_clips(self._call_language)
+            recordings = [load_clip_pcm(SYSTEM_AUDIO_DIR / f"{clip.name}.wav") for clip in clips]
+            opening_version = system_clips.opening_version(self._call_language)
+            # All or nothing: half a bilingual notice is not the version
+            # the consent record would claim was played.
+            pcm = None if None in recordings else b"".join(recordings)
             if pcm is None or self._publish_source is None:
                 # Never fail the call over a missing recording -- but this
                 # is a compliance gap, so it is loud, and no consent row
@@ -563,7 +595,7 @@ class CallOrchestrator:
                 log_event(
                     "opening_disclosure_unavailable",
                     self._room.name,
-                    payload={"opening_version": OPENING_SCRIPT_VERSION},
+                    payload={"opening_version": opening_version},
                     level="ERROR",
                 )
             else:
@@ -577,11 +609,12 @@ class CallOrchestrator:
                 played = True
                 played_at = datetime.now(timezone.utc).isoformat()
                 engine = self._active_engine()
-                self._record_system_line(system_clips.OPENING.text)
+                for clip in clips:
+                    self._record_system_line(clip.text)
                 log_event(
                     "opening_disclosure_played",
                     self._room.name,
-                    payload={"opening_version": OPENING_SCRIPT_VERSION, "path": engine},
+                    payload={"opening_version": opening_version, "path": engine},
                 )
                 self._tasks.append(asyncio.create_task(self._record_opening_consent(played_at, engine)))
             self._mark_agent_activity()
@@ -617,7 +650,7 @@ class CallOrchestrator:
                 self._room.name,
                 purposes=("recording", "data_processing"),
                 evidence={
-                    "opening_version": OPENING_SCRIPT_VERSION,
+                    "opening_version": system_clips.opening_version(self._call_language),
                     "played_at": played_at,
                     "path": engine,
                     "disclosed": ["ai_assistant", "transcription", "privacy_notice_on_request", "human_on_request"],
@@ -658,6 +691,8 @@ class CallOrchestrator:
         return True
 
     async def _send_greeting_kickoff(self, send_text, text: str = GREETING_KICKOFF_TEXT) -> None:
+        if self._call_language == "ar":
+            text += ARABIC_KICKOFF_SUFFIX
         try:
             await send_text(text)
             logger.info("Sent connect greeting kickoff -- agent opens the call")
@@ -948,7 +983,7 @@ class CallOrchestrator:
         cue = VocalFillerPlayer(
             self._publish_source,
             delay_seconds=self._backchannel_delay_seconds,
-            prefix=ACK_PREFIX,
+            prefix=self._filler_prefix(ACK_PREFIX),
             gain=BACKCHANNEL_GAIN,
             # The agent taking its turn during the wait turns a cue into
             # an interruption of the agent's own speech.
@@ -1080,6 +1115,26 @@ class CallOrchestrator:
             self._caller_speech_ended_at = None
         self._screen_caller_utterance(completed_text)
 
+    def _filler_prefix(self, prefix: str) -> str:
+        # filler_audio/ar/ holds the Arabic set under the same names.
+        return f"{system_clips.ARABIC_DIR}/{prefix}" if self._spoken_language == "ar" else prefix
+
+    def _track_spoken_language(self, text: str) -> None:
+        """Follow the caller between Arabic and English. One word ("OK",
+        a building name) is not a switch -- the same rule the prompt gives
+        the model, so recordings and agent stay in step."""
+        if self._call_language != "ar" or len(text.split()) < 2:
+            return
+        self._spoken_language = dominant_language(text) or self._spoken_language
+
+    def _residents_redirect(self, default_text: str) -> tuple[Path, str]:
+        """Recording and wording of the "who lives there" refusal. Only an
+        English call in the US cites US fair housing law."""
+        if self._spoken_language == "en" and self._market == "US":
+            return FAIR_HOUSING_AUDIO_PATH, default_text
+        clip = system_clips.localized(system_clips.RESIDENTS_REDIRECT, self._spoken_language)
+        return SYSTEM_AUDIO_DIR / f"{clip.name}.wav", clip.text
+
     def _screen_caller_utterance(self, raw_text: str) -> None:
         """Every deterministic check on one finished caller utterance, in
         priority order. Engine-agnostic: the cascaded fallback emits the
@@ -1087,6 +1142,7 @@ class CallOrchestrator:
         (PV-AI-10).
 
         Everything below sees the card-masked text only (PV-PRIV-05)."""
+        self._track_spoken_language(raw_text)
         text, card_count = mask_card_numbers(raw_text)
         if card_count:
             self._on_card_number_detected(text, card_count)
@@ -1225,7 +1281,7 @@ class CallOrchestrator:
         ack = VocalFillerPlayer(
             self._publish_source,
             delay_seconds=self._ack_delay_seconds,
-            prefix=ACK_PREFIX,
+            prefix=self._filler_prefix(ACK_PREFIX),
         )
         ack.start()
         self._ack_filler = ack
@@ -1272,11 +1328,12 @@ class CallOrchestrator:
 
     async def _play_fair_housing_response(self, response: str) -> None:
         current_task = asyncio.current_task()
+        audio_path, response = self._residents_redirect(response)
         try:
             source = self._publish_source
             if source is None:
                 raise RuntimeError("Audio source is unavailable during Fair Housing response playback")
-            with wave.open(str(FAIR_HOUSING_AUDIO_PATH), "rb") as audio_file:
+            with wave.open(str(audio_path), "rb") as audio_file:
                 audio_format = (audio_file.getframerate(), audio_file.getnchannels(), audio_file.getsampwidth())
                 if audio_format != (GEMINI_OUTPUT_RATE_HZ, 1, 2):
                     raise ValueError(f"Invalid Fair Housing response audio format: {audio_format}")
@@ -1457,7 +1514,13 @@ class CallOrchestrator:
         return True
 
     async def _play_system_clip(self, clip: SystemClip, reason: str, cut_model_turn: bool) -> bool:
-        pcm = load_clip_pcm(SYSTEM_AUDIO_DIR / f"{clip.name}.wav")
+        spoken = system_clips.localized(clip, self._spoken_language)
+        pcm = load_clip_pcm(SYSTEM_AUDIO_DIR / f"{spoken.name}.wav")
+        if pcm is None and spoken is not clip:
+            # English beats silence: both languages are in use on this call.
+            pcm = load_clip_pcm(SYSTEM_AUDIO_DIR / f"{clip.name}.wav")
+        else:
+            clip = spoken
         if pcm is None or self._publish_source is None:
             log_event("system_clip_unavailable", self._room.name, payload={"clip": clip.name}, level="ERROR")
             return False
@@ -1713,7 +1776,11 @@ class CallOrchestrator:
         # "speaking" for barge-in purposes -- a caller talking over a
         # filler clip should interrupt it exactly like any other agent
         # speech (handled by the shared _agent_speaking flag).
-        filler = VocalFillerPlayer(self._publish_source, delay_seconds=self._filler_delay_seconds)
+        filler = VocalFillerPlayer(
+            self._publish_source,
+            delay_seconds=self._filler_delay_seconds,
+            prefix=self._filler_prefix(TOOL_PREFIX),
+        )
         filler.start()
         self._active_filler = filler
         self._agent_speaking = True

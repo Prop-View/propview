@@ -74,6 +74,9 @@ class Scenario:
     tenant_id: str = "test-e2e-voice"
     caller_phone_number: str = "+15125559876"
     agency_name: str = "Austin Realty"
+    call_language: str = "en"
+    market: str = "US"
+    time_zone: str = "America/Chicago"
 
 
 async def run_scenario(scenario: Scenario, tool_router_url: str = "http://localhost:8000") -> tuple[bool, str, ScenarioResult]:
@@ -85,13 +88,20 @@ async def run_scenario(scenario: Scenario, tool_router_url: str = "http://localh
     # tool exists at all, and (correctly, given its instructions for a
     # tool that truly isn't available) apologizes and says it can't
     # transfer instead of ever attempting to call it.
-    gemini_tools = build_gemini_tools(remote_tools)
+    gemini_tools = build_gemini_tools(remote_tools, scenario.market)
 
     turns: list[TurnLog] = []
     lead_id: int | None = None
 
     async with GeminiLiveSession(
-        system_instruction=build_system_prompt(scenario.agency_name), tools=gemini_tools
+        system_instruction=build_system_prompt(
+            scenario.agency_name,
+            time_zone=scenario.time_zone,
+            call_language=scenario.call_language,
+            market=scenario.market,
+        ),
+        tools=gemini_tools,
+        language_code="" if scenario.call_language == "ar" else None,  # as call_session.py does
     ) as session:
         for caller_text in scenario.caller_turns:
             await session.send_text(caller_text)

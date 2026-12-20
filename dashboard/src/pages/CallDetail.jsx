@@ -30,7 +30,7 @@ export default function CallDetail() {
 
   return (
     <div className="space-y-5 max-w-[900px]">
-      <Link
+      <Link viewTransition
         to="/calls"
         className="inline-flex items-center gap-1.5 text-[13px] text-text-secondary hover:text-text transition-colors"
       >
@@ -148,6 +148,7 @@ export default function CallDetail() {
                   {turn.speaker === 'agent' ? <Bot size={14} /> : <User size={14} />}
                 </div>
                 <div
+                  dir="auto"
                   className={`max-w-[80%] px-3.5 py-2.5 rounded-2xl text-[13px] leading-relaxed ${
                     turn.speaker === 'agent'
                       ? 'bg-border-light text-text rounded-tl-md'
@@ -163,7 +164,7 @@ export default function CallDetail() {
             ))}
           </div>
         ) : interaction.transcript ? (
-          <pre className="text-[13px] text-text-secondary whitespace-pre-wrap leading-relaxed">
+          <pre dir="auto" className="text-[13px] text-text-secondary whitespace-pre-wrap leading-relaxed">
             {interaction.transcript}
           </pre>
         ) : (

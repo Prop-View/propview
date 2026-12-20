@@ -26,19 +26,23 @@ real audio output, since that needs a real key.
 
 from __future__ import annotations
 
+import re
 from typing import AsyncIterator
 
 from cartesia import AsyncCartesia
 
 SAMPLE_RATE_HZ = 24000  # matches orchestrator.py's GEMINI_OUTPUT_RATE_HZ
 DEFAULT_MODEL_ID = "sonic-2"
+ARABIC_MODEL_ID = "sonic-3.5"  # sonic-2 does not speak Arabic
+_ARABIC_LETTER = re.compile(r"[\u0621-\u064A]")
 
 
 class CartesiaTTS:
-    def __init__(self, api_key: str, voice_id: str, model_id: str = DEFAULT_MODEL_ID):
+    def __init__(self, api_key: str, voice_id: str, model_id: str | None = None, language: str = "en"):
         self._client = AsyncCartesia(api_key=api_key)
         self._voice_id = voice_id
-        self._model_id = model_id
+        self._model_id = model_id or (ARABIC_MODEL_ID if language == "ar" else DEFAULT_MODEL_ID)
+        self._language = language
 
     async def synthesize(self, text: str) -> AsyncIterator[bytes]:
         """Yields raw PCM16LE chunks at 24kHz as Cartesia produces them.
@@ -52,11 +56,16 @@ class CartesiaTTS:
         awaited `tts.bytes()` directly as an async iterator raised
         `TypeError: 'async for' requires an object with __aiter__`, since
         it returns a coroutine, not an async generator.)"""
+        options = {}
+        if self._language == "ar":
+            # The model answers in either language, so go by the reply.
+            options["language"] = "ar" if _ARABIC_LETTER.search(text) else "en"
         response = await self._client.tts.generate(
             model_id=self._model_id,
             transcript=text,
             voice=self._voice_id,
             output_format={"container": "raw", "encoding": "pcm_s16le", "sample_rate": SAMPLE_RATE_HZ},
+            **options,
         )
         async for chunk in response.iter_bytes():
             yield chunk

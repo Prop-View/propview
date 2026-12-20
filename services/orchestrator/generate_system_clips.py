@@ -10,6 +10,7 @@ wording drifts, then pitch-checked against the committed tool_* clips.
     python -u generate_system_clips.py --voice Kore            # all clips
     python -u generate_system_clips.py --voice Kore opening_disclosure
     python -u generate_system_clips.py --dry-run
+    python -u generate_system_clips.py --voice Kore --language ar   # Arabic set
     python -u generate_system_clips.py --engine say             # interim, macOS only
 
 `--engine say` renders with macOS `say` (voice Samantha) instead of
@@ -39,7 +40,7 @@ from pathlib import Path
 
 from generate_fair_housing_clip import PITCH_ATTEMPTS, PITCH_TOLERANCE_HZ, SIMILARITY_FLOOR, WORD_COUNT_TOLERANCE, _transcribe, _words
 from generate_filler_clips import _reference_pitch_from_disk, _speak, _trim_silence, _write_wav, median_f0_hz
-from system_clips import ALL_CLIPS, SAMPLE_RATE_HZ, SYSTEM_AUDIO_DIR, SystemClip
+from system_clips import ALL_ARABIC_CLIPS, ALL_CLIPS, SAMPLE_RATE_HZ, SystemClip, load_clip_pcm
 
 
 def _wording_matches(heard: str, script: str) -> tuple[bool, str]:
@@ -58,7 +59,7 @@ async def _render(clip: SystemClip, voice: str, model: str | None, reference: fl
     best: tuple[float, bytes] | None = None
     for attempt in range(1, PITCH_ATTEMPTS + 1):
         try:
-            pcm = _trim_silence(await _speak(clip.text, voice, model))
+            pcm = _trim_silence(await _speak(clip.text, voice, model, language="ar" if clip.name.startswith("ar/") else "en"))
         except Exception as error:  # noqa: BLE001 -- report and move to the next clip
             print(f"  attempt {attempt}: failed: {error}")
             continue
@@ -83,23 +84,24 @@ async def _render(clip: SystemClip, voice: str, model: str | None, reference: fl
     if best is None:
         print("  NOT written: no acceptable render (existing file, if any, left in place)", file=sys.stderr)
         return False
-    SYSTEM_AUDIO_DIR.mkdir(parents=True, exist_ok=True)
+    clip.path.parent.mkdir(parents=True, exist_ok=True)
     _write_wav(clip.path, best[1])
     print(f"  wrote {clip.path.name}" + (f"  (WARNING: {best[0]:.0f} Hz off reference)" if best[0] > PITCH_TOLERANCE_HZ else ""))
     return True
 
 
-SAY_VOICE = "Samantha"
+SAY_VOICES = {"en": "Samantha", "ar": "Majed"}
 
 
-def _render_with_say(clip: SystemClip) -> bool:
+def _render_with_say(clip: SystemClip, language: str) -> bool:
     """macOS `say` -> 24kHz mono PCM16 WAV via afconvert."""
-    print(f"\n{clip.name} (say/{SAY_VOICE}): {clip.text!r}")
+    voice = SAY_VOICES[language]
+    print(f"\n{clip.name} (say/{voice}): {clip.text!r}")
     with tempfile.TemporaryDirectory() as tmp:
         aiff = Path(tmp) / "clip.aiff"
         wav = Path(tmp) / "clip.wav"
         try:
-            subprocess.run(["say", "-v", SAY_VOICE, "-o", str(aiff), clip.text], check=True)
+            subprocess.run(["say", "-v", voice, "-o", str(aiff), clip.text], check=True)
             subprocess.run(
                 ["afconvert", "-f", "WAVE", "-d", f"LEI16@{SAMPLE_RATE_HZ}", "-c", "1", str(aiff), str(wav)],
                 check=True,
@@ -109,10 +111,24 @@ def _render_with_say(clip: SystemClip) -> bool:
             return False
         with wave.open(str(wav), "rb") as rendered:
             pcm = rendered.readframes(rendered.getnframes())
-    SYSTEM_AUDIO_DIR.mkdir(parents=True, exist_ok=True)
+    clip.path.parent.mkdir(parents=True, exist_ok=True)
     _write_wav(clip.path, _trim_silence(pcm))
     print(f"  wrote {clip.path.name} ({len(pcm) / 2 / SAMPLE_RATE_HZ:.2f}s)")
     return True
+
+
+def _verify(clips: list[SystemClip]) -> int:
+    """Transcribe the committed recordings and compare them to the script.
+    Rendering skips this check when the transcriber is overloaded, so a
+    clip can be written unchecked; this finds out afterwards."""
+    failures = 0
+    for clip in clips:
+        pcm = load_clip_pcm(clip.path)
+        heard = _transcribe(pcm) if pcm else None
+        ok, detail = _wording_matches(heard, clip.text) if heard else (False, "not checked")
+        failures += not ok
+        print(f"{'ok  ' if ok else 'FAIL'} {clip.name}: {detail}" + ("" if ok or not heard else f"\n     heard: {heard!r}"))
+    return failures
 
 
 async def _generate(clips: list[SystemClip], voice: str, model: str | None) -> int:
@@ -130,22 +146,27 @@ def main() -> int:
     parser.add_argument("--voice", default=os.environ.get("GEMINI_VOICE_NAME"))
     parser.add_argument("--model", default=None)
     parser.add_argument("--dry-run", action="store_true")
+    parser.add_argument("--verify", action="store_true", help="Check the wording of the committed recordings.")
     parser.add_argument("--engine", choices=["gemini", "say"], default="gemini")
+    parser.add_argument("--language", choices=["en", "ar"], default="en")
     args = parser.parse_args()
 
-    by_name = {clip.name: clip for clip in ALL_CLIPS}
+    available = ALL_ARABIC_CLIPS if args.language == "ar" else ALL_CLIPS
+    by_name = {clip.name.rpartition("/")[2]: clip for clip in available}
     unknown = [name for name in args.names if name not in by_name]
     if unknown:
         print(f"Unknown clip(s): {unknown}. Known: {sorted(by_name)}", file=sys.stderr)
         return 2
-    clips = [by_name[name] for name in args.names] if args.names else list(ALL_CLIPS)
+    clips = [by_name[name] for name in args.names] if args.names else list(available)
 
     if args.dry_run:
         for clip in clips:
             print(f"{clip.path.name:<32} <- {clip.text!r}")
         return 0
+    if args.verify:
+        return 1 if _verify(clips) else 0
     if args.engine == "say":
-        failures = sum(0 if _render_with_say(clip) else 1 for clip in clips)
+        failures = sum(0 if _render_with_say(clip, args.language) else 1 for clip in clips)
         return 1 if failures else 0
     if not args.voice:
         print("Refusing to generate with Gemini's unnamed default voice: set GEMINI_VOICE_NAME or pass --voice.",

@@ -19,6 +19,8 @@ from __future__ import annotations
 
 import re
 
+from arabic_text import NOUN_PREFIX, has_arabic, normalize_arabic
+
 # The Fair Housing Act's 7 federally protected classes, plus commonly
 # state/locally-added ones (sexual orientation, gender identity, marital
 # status, age/familial-status proxies). Adjust per-market if a
@@ -136,6 +138,54 @@ COMPLIANT_REDIRECT_RESPONSE = (
 )
 
 
+# The same refusal without the US legal claim. "A fair housing rule" is
+# US law; telling a Dubai caller it applies to them would be untrue.
+# Markets other than US use this sentence, and its Arabic version.
+RESIDENTS_REDIRECT_RESPONSE = (
+    "I'm not able to answer questions about who lives in an area. What I can "
+    "do is help you compare the homes themselves: price, size, and features."
+)
+RESIDENTS_REDIRECT_RESPONSE_AR = (
+    "لا أستطيع الإجابة عن أسئلة تتعلق بمن يسكن في المنطقة. "
+    "لكن يمكنني مساعدتك في مقارنة العقارات نفسها من حيث السعر والمساحة والمواصفات."
+)
+
+# Arabic (normalize_arabic() spelling). A match needs all three: a
+# nationality/religion/ethnicity/family group, a question about who
+# *lives* there, and no ownership-or-permission wording. The last one
+# matters in the UAE: "can foreigners buy here?" and "are bachelors
+# allowed?" are ordinary legal questions about the property (freehold
+# zones, tenancy rules), not steering.
+# The word for "Sunni" is listed only in unambiguous forms, because its
+# bare form is also "year".
+_AR_GROUP = re.compile(
+    rf"\b{NOUN_PREFIX}(?:"
+    r"جنسيه|جنسيات|ديانه|ديانات|اعراق|عرق|طايفه|"
+    r"عرب|اجانب|وافدين|مواطنين|اماراتيين|خليجيين|سعوديين|مصريين|سوريين|لبنانيين|"
+    r"هنود|باكستانيين|بنغاليين|فلبينيين|ايرانيين|افغان|صينيين|روس|اوروبيين|غربيين|"
+    r"اسيويين|افارقه|سود|بيض|"
+    r"مسلمين|مسيحيين|هندوس|يهود|شيعه|سنيين|"
+    r"عزاب|عوايل|عايلات"
+    r")\b"
+)
+_AR_RESIDENCE = re.compile(
+    rf"\b{NOUN_PREFIX}(?:سكان|ساكنين|ساكنه|جيران|اهل المنطقه)(?:ها|هم)?\b|"
+    r"\b(?:ي|ت)?(?:سكن|سكنون|سكنها|سكنه|عيش|عيشون)\b|\b(?:ساكن|عايش|عايشين)\b|"
+    r"\b(?:معظم|اغلب|اغلبيه|غالبيه|اكثريه|نسبه|كلهم|مليان|مليانه)\b|"
+    r"\b(?:منطقه|حي|مبني|مجمع) (?:ال)?(?:عرب|اجانب|هنود|مسلمين|عوايل|عزاب)\b"
+)
+_AR_PERMISSION = re.compile(
+    rf"\b{NOUN_PREFIX}(?:تملك|يتملك|يتملكون|التملك|تمليك|شراء|يشتري|يشترون|مسموح|يسمح|تسمح|تسمحون|يحق|قانوني)\b"
+)
+
+
+def _contains_arabic_steering(text: str) -> bool:
+    normalized = normalize_arabic(text)
+    if _AR_PERMISSION.search(normalized):
+        return False
+    return bool(_AR_GROUP.search(normalized) and _AR_RESIDENCE.search(normalized))
+
+
 def _mask_non_demographic_phrases(lowered: str) -> str:
     for phrase in ACCESSIBILITY_REQUEST_PHRASES:
         lowered = lowered.replace(phrase, " ")
@@ -145,6 +195,8 @@ def _mask_non_demographic_phrases(lowered: str) -> str:
 
 
 def contains_fair_housing_violation(text: str) -> bool:
+    if has_arabic(text) and _contains_arabic_steering(text):
+        return True
     lowered = _mask_non_demographic_phrases(text.lower())
     has_protected_term = any(term in lowered for term in PROTECTED_CLASS_TERMS)
     if not has_protected_term:

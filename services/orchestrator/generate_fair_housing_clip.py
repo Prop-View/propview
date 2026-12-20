@@ -38,6 +38,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "compliance"))
 
+from arabic_text import normalize_arabic  # noqa: E402
 from fair_housing_filter import COMPLIANT_REDIRECT_RESPONSE  # noqa: E402
 
 from generate_filler_clips import (  # noqa: E402
@@ -78,7 +79,9 @@ SIMILARITY_FLOOR = 0.80
 
 
 def _words(text: str) -> list[str]:
-    return re.findall(r"[a-z0-9']+", text.lower())
+    # Arabic is folded first: a transcriber drops the vowel marks and
+    # hamzas the script carries, which is not a wording difference.
+    return re.findall(r"[a-z0-9'\u0621-\u064A]+", normalize_arabic(text.lower()))
 
 
 def _transcribe(pcm: bytes) -> str | None:

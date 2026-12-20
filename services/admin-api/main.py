@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import csv
 import io
 from contextlib import asynccontextmanager
@@ -32,7 +33,7 @@ from fastapi import Depends, FastAPI, File, Form, HTTPException, Query, UploadFi
 from fastapi.exceptions import RequestValidationError  # noqa: E402
 from fastapi.middleware.cors import CORSMiddleware  # noqa: E402
 from fastapi.responses import JSONResponse, StreamingResponse  # noqa: E402
-from pydantic import BaseModel, Field, ValidationError, field_validator  # noqa: E402
+from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_validator  # noqa: E402
 from redis.exceptions import RedisError  # noqa: E402
 
 from accounts import router as accounts_router  # noqa: E402
@@ -91,7 +92,7 @@ def _row_to_dict(row) -> dict:
     for key, value in out.items():
         if isinstance(value, Decimal):
             out[key] = float(value)
-        elif key == "amenities" and isinstance(value, str):
+        elif key in ("amenities", "payment_plan") and isinstance(value, str):
             out[key] = json.loads(value)
     return out
 
@@ -112,6 +113,7 @@ def _export_row(row) -> dict:
     out = dict(row)
     json_fields = {
         "amenities",
+        "payment_plan",
         "tools_used",
         "input_params",
         "output_result",
@@ -124,6 +126,13 @@ def _export_row(row) -> dict:
         if key in json_fields and isinstance(value, str):
             out[key] = json.loads(value)
     return out
+
+
+# Advertising permits (Trakheesi in Dubai), DLD project numbers and RERA
+# ORNs are short codes. Holding them to letters, digits and separators
+# (no spaces) keeps them from carrying sentences into the agent's tool results or
+# prompt.
+PERMIT_PATTERN = r"^[A-Za-z0-9][A-Za-z0-9/-]{0,39}$"
 
 
 class ListingUpload(BaseModel):
@@ -140,6 +149,9 @@ class ListingUpload(BaseModel):
     listing_agent: str | None = None
     amenities: list[str] = Field(default_factory=list)
     project_id: int | None = None
+    # Migration 024.
+    completion_status: Literal["ready", "off_plan"] = "ready"
+    advertising_permit: str | None = Field(default=None, pattern=PERMIT_PATTERN)
 
 
 class ListingsUploadRequest(BaseModel):
@@ -191,6 +203,32 @@ class TenantOperationalSettingsRequest(BaseModel):
     booking_min_notice_minutes: int | None = Field(default=None, ge=0, le=10080)
     voice_name: str | None = Field(default=None, min_length=1, max_length=80)
     greeting: str | None = Field(default=None, min_length=1, max_length=500)
+    # Migration 023. Not nullable: omit the field to leave it unchanged.
+    call_language: Literal["en", "ar"] = "en"
+    market: Literal["US", "AE"] = "US"
+    # Migration 024: RERA ORN in Dubai. The agent quotes it when asked.
+    brokerage_licence_number: str | None = Field(default=None, pattern=PERMIT_PATTERN)
+    # Migration 025. Not nullable: omit to leave unchanged.
+    follow_up_channel: Literal["sms", "whatsapp"] = "sms"
+    whatsapp_templates: dict = Field(default_factory=dict)
+
+    @field_validator("whatsapp_templates")
+    @classmethod
+    def validate_whatsapp_templates(cls, value: dict) -> dict:
+        """Twilio Content SIDs of the agency's approved templates, per
+        message and language. Only SIDs are stored: the wording lives in
+        Meta's approval and cannot be changed from here."""
+        kinds = {"visit_confirmation", "no_show", "nurture"}
+        unknown = set(value) - kinds
+        if unknown:
+            raise ValueError(f"unknown template(s) {sorted(unknown)}; expected any of {sorted(kinds)}")
+        for kind, by_language in value.items():
+            if not isinstance(by_language, dict) or not set(by_language) <= {"en", "ar"}:
+                raise ValueError(f"{kind!r} must map 'en' and/or 'ar' to a Content SID")
+            for sid in by_language.values():
+                if not isinstance(sid, str) or not re.fullmatch(r"HX[0-9a-f]{32}", sid):
+                    raise ValueError(f"{kind!r} has a value that is not a Twilio Content SID (HX + 32 hex)")
+        return value
 
     @field_validator("greeting")
     @classmethod
@@ -277,6 +315,84 @@ class ListingUpdateRequest(BaseModel):
     listing_agent: str | None = None
     amenities: list[str] | None = None
     project_id: int | None = None
+    completion_status: Literal["ready", "off_plan"] | None = None
+    advertising_permit: str | None = Field(default=None, pattern=PERMIT_PATTERN)
+
+
+class PaymentMilestone(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    milestone: str = Field(min_length=1, max_length=80)
+    percent: float = Field(gt=0, le=100)
+
+
+def _validate_payment_plan(plan: list[PaymentMilestone] | None) -> list[PaymentMilestone] | None:
+    """An empty plan means "not entered". A non-empty one must add up to
+    100%: the agent reads these out as the whole price, and a plan that
+    sums to 90 would have it misstate what the caller pays."""
+    if not plan:
+        return plan
+    total = sum(step.percent for step in plan)
+    if abs(total - 100) > 0.01:
+        raise ValueError(f"payment_plan percentages must add up to 100 (they add up to {total:g})")
+    return plan
+
+
+class ProjectRequest(BaseModel):
+    """An off-plan development (migration 024). Every unit listed in it
+    shares its handover date, construction progress and payment plan."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    name: str = Field(min_length=1, max_length=200)
+    developer: str | None = Field(default=None, max_length=200)
+    city: str = Field(min_length=1, max_length=200)
+    state: str = Field(min_length=1, max_length=100)
+    description: str | None = Field(default=None, max_length=5000)
+    dld_project_number: str | None = Field(default=None, pattern=PERMIT_PATTERN)
+    construction_status: Literal["not_started", "under_construction", "on_hold", "completed", "cancelled"] | None = None
+    escrow_account_registered: bool | None = None
+    completion_percent: float | None = Field(default=None, ge=0, le=100)
+    completion_as_of: date | None = None
+    expected_handover: date | None = None
+    payment_plan: list[PaymentMilestone] = Field(default_factory=list, max_length=12)
+    advertising_permit: str | None = Field(default=None, pattern=PERMIT_PATTERN)
+
+    @field_validator("payment_plan")
+    @classmethod
+    def validate_payment_plan(cls, value):
+        return _validate_payment_plan(value)
+
+
+class ProjectUpdateRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    name: str | None = Field(default=None, min_length=1, max_length=200)
+    developer: str | None = Field(default=None, max_length=200)
+    city: str | None = Field(default=None, min_length=1, max_length=200)
+    state: str | None = Field(default=None, min_length=1, max_length=100)
+    description: str | None = Field(default=None, max_length=5000)
+    dld_project_number: str | None = Field(default=None, pattern=PERMIT_PATTERN)
+    construction_status: Literal["not_started", "under_construction", "on_hold", "completed", "cancelled"] | None = None
+    escrow_account_registered: bool | None = None
+    completion_percent: float | None = Field(default=None, ge=0, le=100)
+    completion_as_of: date | None = None
+    expected_handover: date | None = None
+    payment_plan: list[PaymentMilestone] | None = Field(default=None, max_length=12)
+    advertising_permit: str | None = Field(default=None, pattern=PERMIT_PATTERN)
+
+    @field_validator("payment_plan")
+    @classmethod
+    def validate_payment_plan(cls, value):
+        return _validate_payment_plan(value)
+
+
+PROJECT_COLUMNS = (
+    "id, name, developer, city, state, description, dld_project_number, construction_status, "
+    "escrow_account_registered, "
+    "completion_percent, completion_as_of, expected_handover, payment_plan, advertising_permit, "
+    "created_at, updated_at"
+)
 
 
 class DataRetentionPolicyRequest(BaseModel):
@@ -492,8 +608,9 @@ async def upload_listings(
                 """
                 INSERT INTO properties
                     (tenant_id, project_id, address, city, state, property_type, status,
-                     beds, baths, sqft, price, hoa_fee, listing_agent, amenities)
-                VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14::jsonb)
+                     beds, baths, sqft, price, hoa_fee, listing_agent, amenities,
+                     completion_status, advertising_permit)
+                VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14::jsonb, $15, $16)
                 RETURNING id
                 """,
                 tenant_id,
@@ -510,6 +627,8 @@ async def upload_listings(
                 listing.hoa_fee,
                 listing.listing_agent,
                 json.dumps(listing.amenities),
+                listing.completion_status,
+                listing.advertising_permit,
             )
             inserted_ids.append(row_id)
         await write_audit(
@@ -568,9 +687,11 @@ async def upload_listings_csv(
                 for amenity in normalized["amenities"].split("|")
                 if amenity.strip()
             ]
-        for key in ("beds", "baths", "sqft", "hoa_fee", "listing_agent", "project_id"):
+        for key in ("beds", "baths", "sqft", "hoa_fee", "listing_agent", "project_id", "advertising_permit"):
             if normalized.get(key) == "":
                 normalized[key] = None
+        if normalized.get("completion_status") == "":
+            normalized.pop("completion_status")  # blank cell: the 'ready' default
         try:
             listings.append(ListingUpload.model_validate(normalized))
         except ValidationError as exc:
@@ -598,14 +719,16 @@ async def upload_listings_csv(
                 """
                 INSERT INTO properties
                     (tenant_id, project_id, address, city, state, property_type, status,
-                     beds, baths, sqft, price, hoa_fee, listing_agent, amenities)
-                VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14::jsonb)
+                     beds, baths, sqft, price, hoa_fee, listing_agent, amenities,
+                     completion_status, advertising_permit)
+                VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14::jsonb, $15, $16)
                 RETURNING id
                 """,
                 tenant_id, listing.project_id, listing.address, listing.city,
                 listing.state, listing.property_type, listing.status,
                 listing.beds, listing.baths, listing.sqft, listing.price,
                 listing.hoa_fee, listing.listing_agent, json.dumps(listing.amenities),
+                listing.completion_status, listing.advertising_permit,
             )
             inserted_ids.append(row_id)
         await write_audit(
@@ -715,7 +838,7 @@ async def update_listing(
     updates = request.model_dump(exclude_unset=True)
     if not updates:
         raise HTTPException(status_code=400, detail="At least one listing field must be provided")
-    non_nullable = {"address", "city", "state", "property_type", "status", "price", "amenities"}
+    non_nullable = {"address", "city", "state", "property_type", "status", "price", "amenities", "completion_status"}
     if any(field in updates and updates[field] is None for field in non_nullable):
         raise HTTPException(status_code=422, detail="Required listing fields cannot be cleared")
     if "project_id" in updates and updates["project_id"] is not None:
@@ -741,7 +864,8 @@ async def update_listing(
             UPDATE properties SET {assignments}, updated_at = now()
             WHERE tenant_id = $1 AND id = $2
             RETURNING id, address, city, state, property_type, status, beds, baths,
-                      sqft, price, hoa_fee, listing_agent, amenities, updated_at
+                      sqft, price, hoa_fee, listing_agent, amenities, project_id,
+                      completion_status, advertising_permit, updated_at
             """,
             *values,
         )
@@ -774,6 +898,150 @@ async def delete_listing(
         await write_audit(
             conn, tenant_id, "listing.deleted", principal.user_id, "property", property_id
         )
+    return {"id": deleted, "deleted": True}
+
+
+@app.get(
+    "/admin/tenants/{tenant_id}/projects",
+    dependencies=[Depends(require_tenant_auth), Depends(rate_limited(DASHBOARD_LIMIT, budget="dashboard"))],
+)
+async def list_projects(tenant_id: str):
+    async with tenant_connection(tenant_id) as conn:
+        rows = await conn.fetch(
+            f"SELECT {PROJECT_COLUMNS} FROM projects WHERE tenant_id = $1 ORDER BY name, id",
+            tenant_id,
+        )
+        counts = await conn.fetch(
+            """
+            SELECT project_id, count(*) AS listings
+            FROM properties WHERE tenant_id = $1 AND project_id IS NOT NULL
+            GROUP BY project_id
+            """,
+            tenant_id,
+        )
+    listings = {row["project_id"]: row["listings"] for row in counts}
+    items = []
+    for row in rows:
+        item = _row_to_dict(row)
+        item["listing_count"] = listings.get(row["id"], 0)
+        items.append(item)
+    return {"items": items, "total": len(items)}
+
+
+def _project_values(updates: dict) -> dict:
+    """Pydantic models -> what asyncpg binds: the plan as JSON text."""
+    if updates.get("payment_plan") is not None:
+        updates["payment_plan"] = json.dumps(
+            [step if isinstance(step, dict) else step.model_dump() for step in updates["payment_plan"]]
+        )
+    return updates
+
+
+@app.post(
+    "/admin/tenants/{tenant_id}/projects",
+    status_code=201,
+    dependencies=[Depends(require_owner_or_machine), Depends(rate_limited())],
+)
+async def create_project(
+    tenant_id: str,
+    request: ProjectRequest,
+    principal: AuthPrincipal = Depends(require_tenant_auth),
+):
+    values = _project_values(request.model_dump())
+    columns = list(values)
+    placeholders = ", ".join(
+        f"${index + 2}" + ("::jsonb" if column == "payment_plan" else "")
+        for index, column in enumerate(columns)
+    )
+    async with tenant_connection(tenant_id) as conn:
+        row = await conn.fetchrow(
+            f"""
+            INSERT INTO projects (tenant_id, {', '.join(columns)})
+            VALUES ($1, {placeholders})
+            RETURNING {PROJECT_COLUMNS}
+            """,
+            tenant_id,
+            *(values[column] for column in columns),
+        )
+        await write_audit(conn, tenant_id, "project.created", principal.user_id, "project", row["id"])
+    return _row_to_dict(row)
+
+
+@app.patch(
+    "/admin/tenants/{tenant_id}/projects/{project_id}",
+    dependencies=[Depends(require_owner_or_machine), Depends(rate_limited())],
+)
+async def update_project(
+    tenant_id: str,
+    project_id: int,
+    request: ProjectUpdateRequest,
+    principal: AuthPrincipal = Depends(require_tenant_auth),
+):
+    updates = request.model_dump(exclude_unset=True)
+    if not updates:
+        raise HTTPException(status_code=400, detail="At least one project field must be provided")
+    if any(updates.get(field) is None for field in ("name", "city", "state") if field in updates):
+        raise HTTPException(status_code=422, detail="Required project fields cannot be cleared")
+    if "payment_plan" in updates and updates["payment_plan"] is None:
+        updates["payment_plan"] = []  # NOT NULL column: clearing means "no plan entered"
+    updates = _project_values(updates)
+    columns = list(updates)
+    assignments = ", ".join(
+        f"{column} = ${index + 3}" + ("::jsonb" if column == "payment_plan" else "")
+        for index, column in enumerate(columns)
+    )
+    async with tenant_connection(tenant_id) as conn:
+        row = await conn.fetchrow(
+            f"""
+            UPDATE projects SET {assignments}, updated_at = now()
+            WHERE tenant_id = $1 AND id = $2
+            RETURNING {PROJECT_COLUMNS}
+            """,
+            tenant_id,
+            project_id,
+            *(updates[column] for column in columns),
+        )
+        if row is None:
+            raise HTTPException(status_code=404, detail="Project not found")
+        await write_audit(
+            conn, tenant_id, "project.updated", principal.user_id, "project", project_id, {"fields": columns}
+        )
+    return _row_to_dict(row)
+
+
+@app.delete(
+    "/admin/tenants/{tenant_id}/projects/{project_id}",
+    dependencies=[Depends(require_owner_or_machine), Depends(rate_limited())],
+)
+async def delete_project(
+    tenant_id: str,
+    project_id: int,
+    principal: AuthPrincipal = Depends(require_tenant_auth),
+):
+    """Refused while listings still point at the project. The foreign key
+    would quietly null their project_id (ON DELETE SET NULL), leaving
+    off-plan units with no handover date or payment plan for the agent to
+    quote -- and knowledge-base chunks attached to the project would be
+    deleted outright (ON DELETE CASCADE)."""
+    async with tenant_connection(tenant_id) as conn:
+        in_use = await conn.fetchval(
+            "SELECT count(*) FROM properties WHERE tenant_id = $1 AND project_id = $2",
+            tenant_id,
+            project_id,
+        )
+        if in_use:
+            raise HTTPException(
+                status_code=409,
+                detail=f"{in_use} listing(s) still belong to this project; move or delete them first",
+            )
+        deleted = await conn.fetchval(
+            "DELETE FROM projects WHERE tenant_id = $1 AND id = $2 RETURNING id",
+            tenant_id,
+            project_id,
+        )
+        if deleted is None:
+            raise HTTPException(status_code=404, detail="Project not found")
+        await write_audit(conn, tenant_id, "project.deleted", principal.user_id, "project", project_id)
     return {"id": deleted, "deleted": True}
 
 
@@ -946,6 +1214,11 @@ OPERATIONAL_SETTING_COLUMNS = (
     "booking_min_notice_minutes",
     "voice_name",
     "greeting",
+    "call_language",
+    "brokerage_licence_number",
+    "follow_up_channel",
+    "whatsapp_templates",
+    "market",
 )
 
 
@@ -963,9 +1236,14 @@ async def get_tenant_operational_settings(tenant_id: str):
         column: row[column] if row else None
         for column in OPERATIONAL_SETTING_COLUMNS
     }
+    if row is None:
+        # the column defaults
+        settings.update(call_language="en", market="US", follow_up_channel="sms", whatsapp_templates={})
     # asyncpg hands JSONB back as a str. Returning it raw would make this
     # endpoint emit a JSON-encoded string where the PUT accepts an object,
     # so a client could not round-trip its own settings.
+    if isinstance(settings.get("whatsapp_templates"), str):
+        settings["whatsapp_templates"] = json.loads(settings["whatsapp_templates"])
     if isinstance(settings.get("booking_hours"), str):
         try:
             settings["booking_hours"] = json.loads(settings["booking_hours"])
@@ -1047,6 +1325,8 @@ async def set_tenant_operational_settings(
         # and fall back to the flat business-hours pair.
         if updates.get("booking_hours") is not None:
             updates["booking_hours"] = json.dumps(updates["booking_hours"])
+        if "whatsapp_templates" in updates:
+            updates["whatsapp_templates"] = json.dumps(updates["whatsapp_templates"])
 
         columns = list(updates)
         values = [tenant_id, *(updates[column] for column in columns)]
@@ -1162,7 +1442,8 @@ async def list_properties(
     params.extend([limit, offset])
     query = f"""
         SELECT id, address, city, state, property_type, status, beds, baths,
-               sqft, price, hoa_fee, listing_agent, amenities, created_at
+               sqft, price, hoa_fee, listing_agent, amenities, project_id,
+               completion_status, advertising_permit, created_at
         FROM properties
         WHERE {' AND '.join(conditions)}
         ORDER BY created_at DESC
@@ -1351,13 +1632,17 @@ TENANT_EXPORT_QUERIES = {
         WHERE tenant_id = $1
     """,
     "projects": """
-        SELECT id, tenant_id, name, developer, city, state, description, created_at
+        SELECT id, tenant_id, name, developer, city, state, description,
+               dld_project_number, construction_status, escrow_account_registered, completion_percent,
+               completion_as_of, expected_handover, payment_plan, advertising_permit,
+               created_at, updated_at
         FROM projects WHERE tenant_id = $1 ORDER BY id
     """,
     "properties": """
         SELECT id, tenant_id, project_id, address, city, state, zip_code,
                property_type, status, beds, baths, sqft, price, hoa_fee,
-               listing_agent, amenities, floor_plan_url, created_at, updated_at
+               listing_agent, amenities, floor_plan_url, completion_status,
+               advertising_permit, created_at, updated_at
         FROM properties WHERE tenant_id = $1 ORDER BY id
     """,
     "knowledge_base_chunks": """

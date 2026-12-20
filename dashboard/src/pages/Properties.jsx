@@ -6,15 +6,11 @@ import EmptyState from '../components/EmptyState'
 import ErrorState from '../components/ErrorState'
 import Loading from '../components/Loading'
 import useApi from '../hooks/useApi'
-
-function formatPrice(n) {
-  if (!n) return '—'
-  if (n >= 1_000_000) return `$${(n / 1_000_000).toFixed(1)}M`
-  return `$${(n / 1_000).toFixed(0)}K`
-}
+import { formatMoney, useCurrency } from '../money'
 
 export default function Properties() {
   const canManage = getAuth().user?.role === 'owner'
+  const currency = useCurrency()
   const [search, setSearch] = useState('')
   const [typeFilter, setTypeFilter] = useState('all')
   const [uploading, setUploading] = useState(false)
@@ -169,7 +165,7 @@ export default function Properties() {
                 </div>
 
                 <div className="text-[20px] font-semibold text-accent mt-3">
-                  {formatPrice(prop.price)}
+                  {prop.price ? formatMoney(prop.price, currency) : '—'}
                 </div>
 
                 <div className="flex items-center gap-4 mt-3 pt-3 border-t border-border-light text-[12px] text-text-secondary">
@@ -189,6 +185,17 @@ export default function Properties() {
                     </span>
                   )}
                 </div>
+
+                {(prop.completion_status === 'off_plan' || prop.advertising_permit) && (
+                  <div className="flex flex-wrap items-center gap-2 mt-2 text-[11px]">
+                    {prop.completion_status === 'off_plan' && (
+                      <span className="px-2 py-0.5 rounded-full bg-amber-50 text-amber-700 font-medium">
+                        Off-plan{prop.project_id ? ` · project ${prop.project_id}` : ''}
+                      </span>
+                    )}
+                    {prop.advertising_permit && <span className="text-text-muted">Permit {prop.advertising_permit}</span>}
+                  </div>
+                )}
 
                 {prop.listing_agent && (
                   <div className="text-[11px] text-text-muted mt-2">
@@ -223,6 +230,45 @@ export default function Properties() {
                       >
                         {['active', 'pending', 'sold', 'off_market'].map((status) => <option key={status} value={status}>{status.replaceAll('_', ' ')}</option>)}
                       </select>
+                    </label>
+                    <label className="text-[11px] text-text-muted">
+                      Completion
+                      <select
+                        value={editValues[prop.id]?.completion_status ?? prop.completion_status ?? 'ready'}
+                        onChange={(event) => setEditValues((current) => ({
+                          ...current,
+                          [prop.id]: { ...current[prop.id], completion_status: event.target.value },
+                        }))}
+                        className="w-full mt-1 px-2 py-1.5 rounded border border-border bg-bg-card text-[12px] text-text"
+                      >
+                        <option value="ready">Ready</option>
+                        <option value="off_plan">Off-plan</option>
+                      </select>
+                    </label>
+                    <label className="text-[11px] text-text-muted">
+                      Project ID
+                      <input
+                        type="number"
+                        min="1"
+                        value={editValues[prop.id]?.project_id ?? prop.project_id ?? ''}
+                        onChange={(event) => setEditValues((current) => ({
+                          ...current,
+                          [prop.id]: { ...current[prop.id], project_id: event.target.value === '' ? null : Number(event.target.value) },
+                        }))}
+                        className="w-full mt-1 px-2 py-1.5 rounded border border-border text-[12px] text-text"
+                      />
+                    </label>
+                    <label className="text-[11px] text-text-muted col-span-2">
+                      Advertising permit (Trakheesi)
+                      <input
+                        pattern="[A-Za-z0-9][A-Za-z0-9/\-]{0,39}"
+                        value={editValues[prop.id]?.advertising_permit ?? prop.advertising_permit ?? ''}
+                        onChange={(event) => setEditValues((current) => ({
+                          ...current,
+                          [prop.id]: { ...current[prop.id], advertising_permit: event.target.value.trim() || null },
+                        }))}
+                        className="w-full mt-1 px-2 py-1.5 rounded border border-border text-[12px] text-text"
+                      />
                     </label>
                   </div>
                   <div className="flex justify-between mt-3">

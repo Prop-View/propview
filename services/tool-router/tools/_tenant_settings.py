@@ -26,6 +26,13 @@ class TenantOperationalSettings:
     # same-minute booking allowed) and must not be confused with unset.
     booking_buffer_minutes: int | None
     booking_min_notice_minutes: int | None
+    # Migration 023. "ar" = Arabic and English texts.
+    call_language: str = "en"
+    # Migrations 023-025: UAE wording, the ORN on texts, WhatsApp templates.
+    market: str = "US"
+    brokerage_licence_number: str | None = None
+    follow_up_channel: str = "sms"
+    whatsapp_templates: dict | None = None
 
 
 async def get_tenant_operational_settings(
@@ -35,7 +42,8 @@ async def get_tenant_operational_settings(
         """
         SELECT agency_name, sms_sender_number, whatsapp_sender_number, time_zone,
                business_hours_start_hour, business_hours_end_hour, booking_hours,
-               booking_buffer_minutes, booking_min_notice_minutes
+               booking_buffer_minutes, booking_min_notice_minutes, call_language,
+               market, brokerage_licence_number, follow_up_channel, whatsapp_templates
         FROM tenant_settings
         WHERE tenant_id = $1
         """,
@@ -77,6 +85,11 @@ async def get_tenant_operational_settings(
         booking_hours=_parse_booking_hours(row["booking_hours"] if row else None),
         booking_buffer_minutes=row["booking_buffer_minutes"] if row else None,
         booking_min_notice_minutes=row["booking_min_notice_minutes"] if row else None,
+        call_language=row["call_language"] if row else "en",
+        market=row["market"] if row else "US",
+        brokerage_licence_number=row["brokerage_licence_number"] if row else None,
+        follow_up_channel=row["follow_up_channel"] if row else "sms",
+        whatsapp_templates=_parse_booking_hours(row["whatsapp_templates"] if row else None) or {},
     )
 
 

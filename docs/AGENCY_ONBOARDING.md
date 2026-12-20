@@ -138,6 +138,23 @@ this hasn't been set for the tenant yet. This is what actually lets one
 shared orchestrator process pool serve multiple tenants under their own
 agency names, rather than one name fixed per deployment.
 
+### 2b-ii. UAE agencies: language and market
+
+In Settings (or `PUT /admin/tenants/{id}/settings`) set `market` to `AE`,
+`call_language` to `ar` (Arabic and English) or `en`, and `time_zone` to
+`Asia/Dubai`.
+
+- Enter prices and service charges in dirhams. Nothing is converted.
+- Put the community in `city` ("Dubai Marina") and the emirate in `state`
+  ("Dubai"). Callers can then search by either. Use `condo` for apartments
+  and `house` for villas; the agent says "apartment" and "villa".
+- Write listings and knowledge-base documents in English. Include ownership
+  rules, fees and visas there: the agent will not answer those from memory.
+- A `+971` transfer number is refused until the operator adds `+971` to
+  `TRANSFER_ALLOWED_INTERNATIONAL_PREFIXES` in admin-api.
+- Read `services/compliance/COMPLIANCE_AND_ESCALATION.md` §4a before any
+  real caller reaches an Arabic line.
+
 ### 2c. Assign a phone number (PROP-101)
 
 After provisioning a real DID and configuring the Twilio SIP trunk /

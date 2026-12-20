@@ -18,6 +18,16 @@ class TenantCallSettings:
     business_hours: tuple[int, int]
     voice_name: str | None
     greeting: str
+    # Migration 023. "ar" means Arabic and English, following the caller.
+    call_language: str = "en"
+    market: str = "US"
+    # Migration 024: RERA ORN in Dubai; quoted to a caller who asks.
+    brokerage_licence_number: str | None = None
+    # Migration 025: follow-up channel and the agency's approved WhatsApp
+    # templates (read by ../follow-up-manager/followup_scan.py).
+    whatsapp_sender_number: str | None = None
+    follow_up_channel: str = "sms"
+    whatsapp_templates: dict | None = None
 
 
 def _local_defaults(agency_name: str | None = None) -> TenantCallSettings:
@@ -35,6 +45,10 @@ def _local_defaults(agency_name: str | None = None) -> TenantCallSettings:
         business_hours=(start_hour, end_hour),
         voice_name=os.environ.get("GEMINI_VOICE_NAME"),
         greeting=os.environ.get("AGENT_GREETING", "Hello, how can I help you today?"),
+        call_language=os.environ.get("CALL_LANGUAGE", "en"),
+        market=os.environ.get("MARKET", "US"),
+        brokerage_licence_number=os.environ.get("BROKERAGE_LICENCE_NUMBER") or None,
+        whatsapp_sender_number=os.environ.get("TWILIO_WHATSAPP_FROM_NUMBER") or None,
     )
 
 
@@ -50,7 +64,8 @@ async def get_tenant_call_settings(
             """
             SELECT agency_name, broker_transfer_number, sms_sender_number,
                    time_zone, business_hours_start_hour, business_hours_end_hour,
-                   voice_name, greeting
+                   voice_name, greeting, call_language, market, brokerage_licence_number,
+                   whatsapp_sender_number, follow_up_channel, whatsapp_templates
             FROM tenant_settings
             WHERE tenant_id = $1
             """,
@@ -77,4 +92,21 @@ async def get_tenant_call_settings(
         business_hours=business_hours,
         voice_name=row["voice_name"] or defaults.voice_name,
         greeting=row["greeting"] or defaults.greeting,
+        call_language=row["call_language"],
+        market=row["market"],
+        brokerage_licence_number=row["brokerage_licence_number"] or defaults.brokerage_licence_number,
+        whatsapp_sender_number=row["whatsapp_sender_number"] or defaults.whatsapp_sender_number,
+        follow_up_channel=row["follow_up_channel"],
+        whatsapp_templates=_parse_json_object(row["whatsapp_templates"]),
     )
+
+
+def _parse_json_object(raw) -> dict:
+    import json
+
+    if isinstance(raw, str):
+        try:
+            raw = json.loads(raw)
+        except ValueError:
+            return {}
+    return raw if isinstance(raw, dict) else {}

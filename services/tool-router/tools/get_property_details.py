@@ -9,6 +9,7 @@ import asyncpg
 from pydantic import BaseModel, ConfigDict, Field
 
 from db import record_to_dict
+from tools._projects import PROJECT_COLUMNS, PROJECT_JOIN, attach_project, screen_permit
 from tools._untrusted_content import ScreenReport, screen_listing
 
 
@@ -22,11 +23,14 @@ class GetPropertyDetailsArgs(BaseModel):
 
 async def get_property_details(connection: asyncpg.Connection, args: GetPropertyDetailsArgs, *, tenant_id: str) -> dict | None:
     row = await connection.fetchrow(
-        """
-        SELECT id, address, city, state, property_type, status, beds, baths, sqft,
-               price, hoa_fee, amenities, floor_plan_url, listing_agent
-        FROM properties
-        WHERE tenant_id = $1 AND id = $2
+        f"""
+        SELECT p.id, p.address, p.city, p.state, p.property_type, p.status, p.beds, p.baths, p.sqft,
+               p.price, p.hoa_fee, p.amenities, p.floor_plan_url, p.listing_agent,
+               p.completion_status, p.advertising_permit,
+               {PROJECT_COLUMNS}
+        FROM properties p
+        {PROJECT_JOIN}
+        WHERE p.tenant_id = $1 AND p.id = $2
         """,
         tenant_id,
         args.property_id,
@@ -37,4 +41,5 @@ async def get_property_details(connection: asyncpg.Connection, args: GetProperty
     # sits alongside the listing's own keys so existing readers of
     # `price`, `address`, ... are unaffected.
     report = ScreenReport(tool="get_property_details", tenant_id=tenant_id)
-    return report.apply(screen_listing(record_to_dict(row), report))
+    listing = screen_permit(screen_listing(record_to_dict(row), report), report)
+    return report.apply(attach_project(listing, report))

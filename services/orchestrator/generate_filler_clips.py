@@ -87,6 +87,15 @@ ACK_PHRASES = [
     "Got it.",
 ]
 
+# Arabic sets, written to filler_audio/ar/ (`--language ar`).
+TOOL_PHRASES_AR = [
+    "لحظة من فضلكم، أتحقق من ذلك.",
+    "ثوانٍ وأبحث لكم عن المعلومة.",
+    "لحظة واحدة لأطلع على التفاصيل.",
+    "دعوني أرى ما المتوفر لدينا.",
+]
+ACK_PHRASES_AR = ["نعم.", "تمام.", "طيب.", "واضح."]
+
 # A lone interjection is the hardest thing here to render consistently.
 # A whole sentence gives Gemini enough context to settle into the voice's
 # normal register; "Okay." on its own does not, and the pitch of a 0.4s
@@ -167,7 +176,9 @@ def median_f0_hz(pcm: bytes) -> float | None:
     return pitches[len(pitches) // 2]
 
 
-async def _speak(phrase: str, voice_name: str, model: str | None, is_ack: bool = False) -> bytes:
+async def _speak(
+    phrase: str, voice_name: str, model: str | None, is_ack: bool = False, language: str = "en"
+) -> bytes:
     """One connect-speak-disconnect round trip. A fresh session per phrase
     keeps each clip free of conversational carry-over from the last one."""
     audio = bytearray()
@@ -175,6 +186,8 @@ async def _speak(phrase: str, voice_name: str, model: str | None, is_ack: bool =
         model=model,
         system_instruction=TTS_SYSTEM_INSTRUCTION + (ACK_DELIVERY_NOTE if is_ack else ""),
         voice_name=voice_name,
+        # The client pins en-US by default; "" lets it read Arabic.
+        language_code="" if language == "ar" else None,
     ) as session:
         await session.send_text(phrase)
         async for event in session.receive_events():
@@ -193,10 +206,12 @@ def _write_wav(path: Path, pcm: bytes) -> None:
         w.writeframes(pcm)
 
 
-async def _generate(kinds: list[str], voice_name: str, model: str | None, dry_run: bool) -> int:
+async def _generate(
+    kinds: list[str], voice_name: str, model: str | None, dry_run: bool, language: str = "en"
+) -> int:
     sets = {
-        "tool": (TOOL_PREFIX, TOOL_PHRASES),
-        "ack": (ACK_PREFIX, ACK_PHRASES),
+        "tool": (TOOL_PREFIX, TOOL_PHRASES_AR if language == "ar" else TOOL_PHRASES),
+        "ack": (ACK_PREFIX, ACK_PHRASES_AR if language == "ar" else ACK_PHRASES),
     }
     failures = 0
     reference_hz: float | None = None
@@ -211,7 +226,8 @@ async def _generate(kinds: list[str], voice_name: str, model: str | None, dry_ru
                 print(f"  reference pitch {reference_hz:.0f} Hz (+/-{ACK_PITCH_TOLERANCE_HZ})")
         rendered: list[float] = []
         for index, phrase in enumerate(phrases, start=1):
-            path = FILLER_DIR / f"{prefix}{index}.wav"
+            path = (FILLER_DIR / "ar" if language == "ar" else FILLER_DIR) / f"{prefix}{index}.wav"
+            path.parent.mkdir(parents=True, exist_ok=True)
             if dry_run:
                 print(f"  would write {path.name:<16} <- {phrase!r}")
                 continue
@@ -224,7 +240,7 @@ async def _generate(kinds: list[str], voice_name: str, model: str | None, dry_ru
             error: Exception | None = None
             for attempt in range(1, attempts + 1):
                 try:
-                    pcm = _trim_silence(await _speak(phrase, voice_name, model, is_ack=is_ack))
+                    pcm = _trim_silence(await _speak(phrase, voice_name, model, is_ack=is_ack, language=language))
                 except Exception as exc:  # one bad phrase should not lose the rest
                     error = exc
                     break
@@ -289,6 +305,7 @@ def main() -> int:
     )
     parser.add_argument("--model", default=None, help="Override $GEMINI_LIVE_MODEL.")
     parser.add_argument("--kind", choices=["tool", "ack", "both"], default="both")
+    parser.add_argument("--language", choices=["en", "ar"], default="en")
     parser.add_argument("--dry-run", action="store_true")
     args = parser.parse_args()
 
@@ -304,7 +321,7 @@ def main() -> int:
     kinds = ["tool", "ack"] if args.kind == "both" else [args.kind]
     FILLER_DIR.mkdir(parents=True, exist_ok=True)
     print(f"Voice: {args.voice}  ->  {FILLER_DIR}")
-    failures = asyncio.run(_generate(kinds, args.voice, args.model, args.dry_run))
+    failures = asyncio.run(_generate(kinds, args.voice, args.model, args.dry_run, args.language))
     if failures:
         print(f"\n{failures} clip(s) failed -- re-run to retry just those.", file=sys.stderr)
     return 1 if failures else 0
