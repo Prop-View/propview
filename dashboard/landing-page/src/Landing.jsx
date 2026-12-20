@@ -123,6 +123,20 @@ const OUTCOMES = [
   ['Follow-up that follows up', 'Missed viewings and buyers who didn’t book can be re-contacted by SMS automatically.'],
 ]
 
+// Only what is built and tested. No latency figures: the measured numbers
+// don't yet meet the plan's targets (see services/vap-sidecar/README.md and
+// tests/integration/README.md), so the page doesn't quote any.
+const TECH = [
+  ['Native speech-to-speech', 'One model hears the caller and speaks the reply. There is no transcribe-then-read relay in between, so tone, pace and hesitation carry through.'],
+  ['Full duplex', 'It listens while it talks. A caller can cut in at any moment and it stops, the way a person would, and the record keeps only what was actually said.'],
+  ['Predictive turn-taking', 'A speech detector running alongside the call notices the caller starting to talk before the model does, and clears the reply already queued.'],
+  ['No dead air', 'When a lookup runs past half a second, it says “let me check that” in the same voice, then gives the answer.'],
+  ['Grounded in your data', 'Every listing, open slot and booking comes from a live database query made during the call, never from the model’s imagination.'],
+  ['English and Arabic', 'Built for both languages, following whichever one the caller is speaking, with a choice of 30 voices.'],
+  ['A backup voice stack', 'If the primary model slows down or drops, the call is built to switch to a separate speech pipeline instead of ending.'],
+  ['Private by design', 'Each agency’s data is walled off at the database level, and personal details are masked before a conversation is stored.'],
+]
+
 const LOG = [
   ['Mon', '200 listings scrolled', 'No fit'],
   ['Wed', 'Enquiry form sent', 'No reply'],
@@ -237,9 +251,9 @@ export default function Landing() {
               <ol className="pv-log" data-reveal aria-label="A week of searching">
                 {LOG.map(([time, where, status]) => (
                   <li key={time}>
-                    <span className="pv-mono">{time}</span>
+                    <span className="pv-meta">{time}</span>
                     <span>{where}</span>
-                    <span className="pv-mono pv-log__status">{status}</span>
+                    <span className="pv-meta pv-log__status">{status}</span>
                   </li>
                 ))}
               </ol>
@@ -253,7 +267,7 @@ export default function Landing() {
         </section>
 
         {/* ───────────────────────── 3 · Introducing ───────────────────────── */}
-        <section className="pv-section pv-intro pv-light" id="method">
+        <section className="pv-section pv-intro pv-dusk" id="method">
           <p className="pv-index pv-center" data-reveal>Introducing Propview</p>
           <h2 className="pv-display pv-center" data-split>
             Describe the home. <em>We’ll find it.</em>
@@ -272,7 +286,7 @@ export default function Landing() {
             <ol className="pv-capabilities__list">
               {CAPABILITIES.map(([title, text], i) => (
                 <li key={title} className="pv-cap" data-row>
-                  <span className="pv-cap__num pv-mono">{String(i + 1).padStart(2, '0')}</span>
+                  <span className="pv-cap__num pv-meta">{String(i + 1).padStart(2, '0')}</span>
                   <h3 className="pv-cap__title">{title}</h3>
                   <p className="pv-cap__text">{text}</p>
                 </li>
@@ -282,7 +296,7 @@ export default function Landing() {
         </section>
 
         {/* ───────────────────────── 4 · Intelligence ───────────────────────── */}
-        <section className="pv-intel" id="platform" data-intel>
+        <section className="pv-intel pv-dusk" id="platform" data-intel>
           <div className="pv-intel__stage">
             <div className="pv-intel__head">
               <p className="pv-index">Listening</p>
@@ -297,7 +311,7 @@ export default function Landing() {
                 </div>
               </div>
               <div className="pv-intel__talk" aria-label="An illustrative enquiry">
-                <p className="pv-tag pv-mono">An example call</p>
+                <p className="pv-tag pv-meta">An example call</p>
                 {ENQUIRY.map((line, i) => (
                   <p key={i} className="pv-said" data-said={i}>
                     {line.said.map((part, j) =>
@@ -309,7 +323,7 @@ export default function Landing() {
               <div className="pv-intel__record">
                 <div className="pv-record">
                   <div className="pv-record__head">
-                    <span className="pv-mono">Lead record</span>
+                    <span className="pv-meta">Lead record</span>
                   </div>
                   <dl>
                     {ENQUIRY.flatMap((line, i) =>
@@ -364,9 +378,9 @@ export default function Landing() {
                     <Img name={name} sizes="(min-width: 900px) 40vw, 80vw" alt={title} />
                   </div>
                   <figcaption>
-                    <span className="pv-tile__num pv-mono">{String(i + 1).padStart(2, '0')}</span>
+                    <span className="pv-tile__num pv-meta">{String(i + 1).padStart(2, '0')}</span>
                     <span className="pv-tile__title">{title}</span>
-                    <span className="pv-tile__label pv-mono">{label}</span>
+                    <span className="pv-tile__label pv-meta">{label}</span>
                   </figcaption>
                 </figure>
               ))}
@@ -378,7 +392,29 @@ export default function Landing() {
         {/* ───────────────────────── 6 · The film ───────────────────────── */}
         <PropviewStory />
 
-        {/* ───────────────────────── 7 · Dashboard ───────────────────────── */}
+        {/* ───────────────────────── 7 · Technology ───────────────────────── */}
+        <section className="pv-section pv-tech pv-dusk" id="technology">
+          <div className="pv-product__head">
+            <p className="pv-index" data-reveal>Under the hood</p>
+            <h2 className="pv-display" data-split>
+              Speech in, speech out. <em>Nothing lost between.</em>
+            </h2>
+            <p className="pv-body" data-reveal>
+              Most voice bots turn the caller into text, think in text, then read a reply aloud. Propview runs on a
+              native speech-to-speech model: it hears a voice and answers in one, in a single step.
+            </p>
+          </div>
+          <div className="pv-tech__grid">
+            {TECH.map(([t, d]) => (
+              <div key={t} className="pv-note" data-row>
+                <h3>{t}</h3>
+                <p>{d}</p>
+              </div>
+            ))}
+          </div>
+        </section>
+
+        {/* ───────────────────────── 8 · Dashboard ───────────────────────── */}
         <section className="pv-section pv-product" data-product>
           <div className="pv-product__head">
             <p className="pv-index" data-reveal>The dashboard</p>
@@ -411,11 +447,11 @@ export default function Landing() {
               </div>
             ))}
           </div>
-          <p className="pv-fineprint pv-mono">Screens from the Propview application, shown with sample data.</p>
+          <p className="pv-fineprint pv-meta">Screens from the Propview application, shown with sample data.</p>
         </section>
 
         {/* ───────────────────────── 8 · Outcome ───────────────────────── */}
-        <section className="pv-section pv-outcome pv-light" id="outcomes">
+        <section className="pv-section pv-outcome pv-dusk" id="outcomes">
           <div className="pv-outcome__grid">
             <div className="pv-outcome__head">
               <p className="pv-index" data-reveal>What changes</p>
@@ -469,23 +505,24 @@ export default function Landing() {
             <p>Finding a home, as easy as asking.</p>
           </div>
           <div>
-            <h4 className="pv-mono">Explore</h4>
+            <h4 className="pv-meta">Explore</h4>
             <a href="#method">Method</a>
             <a href="#platform">Platform</a>
+            <a href="#technology">Technology</a>
             <a href="#outcomes">Outcomes</a>
           </div>
           <div>
-            <h4 className="pv-mono">Agencies</h4>
+            <h4 className="pv-meta">Agencies</h4>
             <Link viewTransition to="/login">Sign in</Link>
             <Link viewTransition to="/signup">Open an account</Link>
             <DemoLink className="pv-footer__demo">Book a demo</DemoLink>
           </div>
           <div>
-            <h4 className="pv-mono">A note</h4>
+            <h4 className="pv-meta">A note</h4>
             <p>The photography on this page is AI-generated and illustrative. It does not show listed properties.</p>
           </div>
         </div>
-        <div className="pv-footer__base pv-mono">
+        <div className="pv-footer__base pv-meta">
           <span>© {YEAR} Propview</span>
           <a href="#top" className="pv-link">Back to the top ↑</a>
         </div>
