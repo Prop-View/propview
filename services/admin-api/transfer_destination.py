@@ -32,6 +32,9 @@ import os
 import re
 
 _NANP = re.compile(r"^\+1([2-9]\d{2})([2-9]\d{2})(\d{4})$")
+# UAE landlines and mobiles only: leaves out +971 900 (premium), 700/600
+# (shared cost) and 800 (freephone, often unreachable from abroad).
+_UAE = re.compile(r"^\+971(?:[234679]\d{7}|5\d{8})$")
 _E164 = re.compile(r"^\+[1-9]\d{1,14}$")
 
 PREMIUM_OR_SPECIAL_NPAS = frozenset(
@@ -74,6 +77,8 @@ def validate_transfer_destination(number: str) -> str:
         raise ValueError("broker_transfer_number must be an E.164 number like +15125550111")
     if not number.startswith("+1"):
         if any(number.startswith(prefix) for prefix in _allowed_international_prefixes()):
+            if number.startswith("+971") and not _UAE.fullmatch(number):
+                raise ValueError("broker_transfer_number must be a UAE landline or mobile number")
             return number
         raise ValueError(
             "broker_transfer_number must be a US number; international transfer "

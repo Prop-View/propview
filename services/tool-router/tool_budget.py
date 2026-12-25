@@ -72,6 +72,8 @@ TOOL_BUDGETS: dict[str, Budget] = {
     # Each of these is a paid Google Maps call (several, for nearby places).
     "get_commute_times": Budget("get_commute_times", _limit("get_commute_times", 10)),
     "get_nearby_places": Budget("get_nearby_places", _limit("get_nearby_places", 8)),
+    # Asked once per call; a few retries at most.
+    "record_marketing_consent": Budget("record_marketing_consent", _limit("record_marketing_consent", 3)),
 }
 
 _NOT_ACTED_FLAGS = ("verification_required", "needs_disambiguation", "confirmation_required")

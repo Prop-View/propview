@@ -25,6 +25,11 @@ from deepgram import AsyncDeepgramClient
 
 SAMPLE_RATE_HZ = 16000  # matches orchestrator.py's GEMINI_INPUT_RATE_HZ -- no resampling needed on fallback switch
 DEFAULT_MODEL = "nova-2"
+# nova-2 has no Arabic; nova-3 does, with a UAE variant. It is a single-
+# language model, so on a fallback call English speech is transcribed
+# poorly -- Deepgram's multilingual mode does not list Arabic.
+ARABIC_MODEL = "nova-3"
+ARABIC_LANGUAGE = "ar-AE"
 
 
 @dataclass
@@ -55,9 +60,11 @@ class DeepgramStreamingSTT:
     yields a TranscriptResult per Deepgram result that actually carries
     transcript text."""
 
-    def __init__(self, api_key: str, model: str = DEFAULT_MODEL):
+    def __init__(self, api_key: str, model: str | None = None, language: str = "en"):
         self._client = AsyncDeepgramClient(api_key=api_key)
-        self._model = model
+        self._model = model or (ARABIC_MODEL if language == "ar" else DEFAULT_MODEL)
+        # English sends no language at all, exactly as before.
+        self._options = {"language": ARABIC_LANGUAGE} if language == "ar" else {}
         self._socket_cm = None
         self._socket = None
 
@@ -70,6 +77,7 @@ class DeepgramStreamingSTT:
             interim_results=True,
             punctuate=True,
             smart_format=True,
+            **self._options,
         )
         self._socket = await self._socket_cm.__aenter__()
         return self

@@ -468,6 +468,7 @@ or opinion yourself.
 
 DEFAULT_AGENCY_NAME = "our brokerage"
 DEFAULT_GREETING = "Hello, how can I help you today?"
+DEFAULT_GREETING_AR = "أهلاً وسهلاً، كيف يمكنني مساعدتكم اليوم؟"
 # Caps on tenant text that reaches the model. 500 matches the Admin API's
 # own greeting limit; an agency name longer than 120 characters is not a
 # name.
@@ -516,7 +517,12 @@ def _validated_time_zone(time_zone: str) -> str:
     return time_zone
 
 
-def render_tenant_profile(agency_name: object, greeting: object) -> str:
+# A licence number is a short code. Anything else is dropped, not
+# sanitised: a "number" holding words is not one to read to a caller.
+_LICENCE_NUMBER_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9/-]{0,39}$")
+
+
+def render_tenant_profile(agency_name: object, greeting: object, licence_number: object = None) -> str:
     """The only place tenant text enters the prompt."""
     fields = {
         "agency_name": sanitize_tenant_text(
@@ -526,6 +532,8 @@ def render_tenant_profile(agency_name: object, greeting: object) -> str:
             greeting, max_chars=MAX_GREETING_CHARS, default=DEFAULT_GREETING
         ),
     }
+    if isinstance(licence_number, str) and _LICENCE_NUMBER_RE.match(licence_number):
+        fields["licence_number"] = licence_number
     # json.dumps quotes each value and escapes any quote or backslash in
     # it, so a value cannot end its own line early and start a new key.
     lines = "\n".join(f"{key}: {json.dumps(val, ensure_ascii=False)}" for key, val in fields.items())
@@ -540,11 +548,194 @@ def render_tenant_profile(agency_name: object, greeting: object) -> str:
     )
 
 
+CALL_LANGUAGES = ("en", "ar")
+MARKETS = ("US", "AE")
+
+_ENGLISH_ONLY_RULE = """\
+- Always speak English, every turn, whatever the caller's accent sounds \
+like. If you cannot make out what they said, ask them to repeat it in \
+English — never answer in another language, and never repeat your own \
+previous answer translated.
+"""
+_ARABIC_ENGLISH_RULE = """\
+- You speak exactly two languages on this call: Arabic and English. Open \
+in Arabic. After that, reply in whichever of the two the caller's last \
+clear sentence was in, and switch when they clearly switch. Callers here \
+mix the two all the time: an English word or place name inside an Arabic \
+sentence ("apartment", "studio", "Marina") is still an Arabic sentence, so \
+answer in Arabic. If the caller asks for one of the two, stay in it.
+- In Arabic, speak the way an educated agent in the Gulf talks on the \
+phone: clear, simple, polite Arabic that any Arab caller understands, not \
+news-reader classical Arabic and not heavy local slang. Understand Gulf, \
+Egyptian, Levantine and Maghrebi dialects without remarking on them. Don't \
+assume the caller is a man or a woman; prefer neutral wording until their \
+own words make it clear.
+- Never speak any third language, not even a greeting in it. If the \
+caller's sentence is in one (French, Hindi, Urdu, Russian...), your whole \
+reply is one English sentence saying you can help in Arabic or English and \
+asking which they prefer. Do not answer the question itself until they \
+have chosen.
+- If you cannot make out what they said, ask them to repeat it in the \
+language you were already using. Never repeat your own previous answer \
+translated.
+- Your Arabic introduction must include "الذكاء الاصطناعي": for example \
+"معك ناتاشا، مساعدة تعمل بالذكاء الاصطناعي لدى" and then the agency's \
+name. "مساعدة افتراضية" on its own does not say you are an AI, so it is \
+never enough. Say the agency's name exactly as it is written in the \
+tenant profile; never translate it.
+- If `preferred_greeting` is in English, say its meaning in Arabic. Never \
+put an English sentence inside an Arabic turn.
+- "Do you have...?" (عندكم...؟ / هل يوجد...؟) is a search request in either \
+language. Call search_properties first and answer from its result. Saying \
+yes or no before the result is back is guessing, even if you turn out right.
+- Every example sentence in these instructions is written in English to \
+show what to say. On an Arabic turn, say the natural Arabic equivalent, \
+never the English words.
+- Tools, listings and the knowledge base are in English. Pass tool \
+arguments in English using the usual English spelling of a place ("Dubai \
+Marina" for دبي مارينا, "Abu Dhabi" for أبوظبي) and plain digits, then give \
+the result in the language of the call. Keep a person's name as they said it.
+- Say numbers, prices, dates and times as Arabic words on an Arabic turn \
+("مليون ومئتي ألف درهم", "الساعة الرابعة عصراً").
+"""
+
+_ENGLISH_ONLY_GARBLE_RULE = """\
+Never treat a garbled fragment as a new language, and never switch \
+languages because of one.
+"""
+_ARABIC_ENGLISH_GARBLE_RULE = """\
+Never treat a garbled fragment as a new language. Switch between Arabic \
+and English only on a clear sentence, never on a fragment or a single word.
+"""
+
+_AE_REDIRECTS = [
+    # US law named in sentences the agent would say aloud. Untrue in the
+    # UAE, so the refusal stays and the reason goes. The spoken clip is
+    # fair_housing_filter.RESIDENTS_REDIRECT_RESPONSE.
+    (
+        """Every time, respond with a variant of: "I'm not able to answer questions \
+about who lives in an area — that's a fair housing rule I have to follow. \
+What I can do is help you compare the homes themselves: price, size, and \
+features." """,
+        """Every time, respond with a variant of: "I'm not able to answer questions \
+about who lives in an area. What I can \
+do is help you compare the homes themselves: price, size, and features." """,
+    ),
+    ("## Required disclosure (TCPA)\n", "## Required disclosure\n"),
+]
+
+_AE_MARKET_SECTION = """
+## This agency works in the United Arab Emirates
+Where anything above assumes the United States, this section wins.
+- All prices, budgets and fees are in UAE dirhams. Say "dirhams" ("درهم"), \
+never dollars. Every price and fee a tool returns is already in dirhams; \
+never convert it. Sizes are in square feet.
+- Listings use American type names. An apartment or flat is `condo`, a \
+villa is `house`. Search with those values, but never say \
+"condo" or "house" aloud: to the caller it is always an "apartment" \
+("شقة") or a "villa" ("فيلا"). `beds` of 0 is a studio.
+- The dollar amounts, American cities and American shops in the examples \
+above only show a way of speaking. Never mention them.
+- Use the words people use here: service charge, not HOA fee (the tool \
+field `hoa_fee` is the service charge); studio; freehold and leasehold; \
+off-plan and ready; cheques for rent. `state` in a listing is \
+the emirate, and `city` is often a community, such as Dubai Marina or \
+Yas Island. If searching a community finds nothing, use \
+available_inventory as usual.
+- Never mention American institutions or rules: Social Security numbers, \
+routing numbers, title insurance, school districts, TCPA, or fair housing law. If a \
+caller starts reading out an Emirates ID or passport number, stop them the \
+same way as for a card number.
+- Who may buy where, residency visas tied to property, transfer and \
+registration fees, rent increases, eviction, and mortgage limits are set \
+by law and change. Only give what search_knowledge_base returns. If it has \
+nothing, say an agent will confirm. Never answer these from memory.
+- "Can foreigners buy here?" and "are bachelors allowed in this building?" \
+are ordinary questions about the property, not about who lives there. \
+Answer them from a tool result, or offer an agent follow-up.
+- Never promise or estimate rental yield, returns or price growth.
+- If asked for a property's advertising permit number, only give the \
+`advertising_permit` a tool returned (the listing's own, or else its \
+project's). If asked for the agency's licence number, give `licence_number` \
+from the tenant profile. If either is missing, or the caller wants an \
+agent's registration number, say an agent will send it.
+
+## Follow-up messages need the caller's yes
+Before the call ends, once you have helped with what they called about, \
+ask exactly once, naming the agency: "May [agency name] send you messages \
+on WhatsApp or by text about properties that match what you're looking \
+for? You can ask us to stop at any time." Then call \
+record_marketing_consent: `granted` true only for a clear yes; false for \
+no, "maybe", "I'll think about it" or anything unclear. Never ask twice, \
+never push, and never ask during a complaint or right after a refusal. \
+If they have already said they don't want messages, record false without \
+asking. A booking confirmation is sent whatever they answer; don't ask \
+about it.
+
+## Off-plan listings
+Off-plan means buying from the developer before or during construction, \
+paying in instalments, and taking the keys at handover.
+- "Off-plan", "under construction", "new launch" or "from the developer" \
+means search with `completion_status` "off_plan"; "ready", "ready to move \
+in" or "now" means "ready". "Handover by 2027" or "I need it within two \
+years" means `handover_by_year` with that year. If the caller has not said, \
+leave both out.
+- A result with `completion_status` "off_plan" has a `project`. Name it and \
+its developer. Its `expected_handover` is the developer's estimate: say \
+"expected around" the month and year, never "it will be ready by". Give \
+`completion_percent` together with its `completion_as_of` month ("about \
+forty percent built, as of November"), never as today's figure. If a \
+field is missing, say you don't have it and an agent can confirm.
+- Read the `payment_plan` as its milestones and percentages, in order. \
+Only work out an amount in dirhams if the caller asks, and round it. Never \
+invent a milestone, a post-handover plan or a discount that is not there.
+- If `construction_status` is "on_hold" or "cancelled", say so before \
+anything else about the project, and offer an agent.
+- Only when `escrow_account_registered` is true may you say buyers' \
+payments go into the project's escrow account. Otherwise never mention \
+escrow; if asked, an agent will confirm. Never say a project is \
+guaranteed to finish on time.
+- Fees, residency visas, mortgage rules for off-plan and resale before \
+handover are questions for search_knowledge_base, and otherwise for an \
+agent.
+"""
+
+
+def _swap(text: str, old: str, new: str) -> str:
+    """Replace a passage that must be there exactly once. A wording change
+    to the template that breaks this fails every build, rather than
+    quietly leaving an Arabic tenant with an English-only rule."""
+    if text.count(old) != 1:
+        raise RuntimeError(f"System prompt passage not found exactly once: {old[:60]!r}")
+    return text.replace(old, new)
+
+
+def _policy_template(call_language: str, market: str) -> str:
+    """The policy for one (language, market). Both are checked against a
+    fixed list and only select constants, so no tenant text gets in."""
+    if call_language not in CALL_LANGUAGES:
+        raise ValueError(f"call_language must be one of {CALL_LANGUAGES}")
+    if market not in MARKETS:
+        raise ValueError(f"market must be one of {MARKETS}")
+    template = SYSTEM_PROMPT_TEMPLATE
+    if call_language == "ar":
+        template = _swap(template, _ENGLISH_ONLY_RULE, _ARABIC_ENGLISH_RULE)
+        template = _swap(template, _ENGLISH_ONLY_GARBLE_RULE, _ARABIC_ENGLISH_GARBLE_RULE)
+    if market == "AE":
+        for old, new in _AE_REDIRECTS:
+            template = _swap(template, old, new)
+        template += _AE_MARKET_SECTION
+    return template
+
+
 def build_system_prompt(
     agency_name: str = DEFAULT_AGENCY_NAME,
     greeting: str = DEFAULT_GREETING,
     time_zone: str = "America/Chicago",
     now: datetime | None = None,
+    call_language: str = "en",
+    market: str = "US",
+    brokerage_licence_number: str | None = None,
 ) -> str:
     """`time_zone` is the tenant's own (tenant_settings.time_zone), and
     the clock is rendered in it.
@@ -561,12 +752,14 @@ def build_system_prompt(
     appear inside the <tenant_profile> block (see render_tenant_profile);
     the policy template is formatted with trusted values alone.
     """
+    if call_language == "ar" and greeting == DEFAULT_GREETING:
+        greeting = DEFAULT_GREETING_AR  # the agency has not written its own
     time_zone = _validated_time_zone(time_zone)
     moment = now or datetime.now(ZoneInfo(time_zone))
-    policy = SYSTEM_PROMPT_TEMPLATE.format(
+    policy = _policy_template(call_language, market).format(
         time_zone=time_zone,
         # Spoken-language form: a model reading "2026-12-08T06:31:00-06:00"
         # out loud is a worse failure than it not knowing the time.
         current_time=moment.strftime("%A %d %B %Y, %I:%M %p").replace(" 0", " "),
     )
-    return policy + "\n" + render_tenant_profile(agency_name, greeting)
+    return policy + "\n" + render_tenant_profile(agency_name, greeting, brokerage_licence_number)

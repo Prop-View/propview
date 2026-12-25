@@ -50,7 +50,7 @@ class _STT:
 async def _fallback_session(monkeypatch, caller_texts, reply="Sure."):
     import cascaded_session
 
-    monkeypatch.setattr(cascaded_session, "DeepgramStreamingSTT", lambda key: _STT(caller_texts))
+    monkeypatch.setattr(cascaded_session, "DeepgramStreamingSTT", lambda key, **kwargs: _STT(caller_texts))
     llm = MagicMock(generate_reply=AsyncMock(return_value=reply))
     monkeypatch.setattr(cascaded_session, "FallbackLLM", lambda key: llm)
 
@@ -58,7 +58,7 @@ async def _fallback_session(monkeypatch, caller_texts, reply="Sure."):
         yield b"\x00\x00" * 480
 
     tts = MagicMock(synthesize=synth, aclose=AsyncMock())
-    monkeypatch.setattr(cascaded_session, "CartesiaTTS", lambda key, voice: tts)
+    monkeypatch.setattr(cascaded_session, "CartesiaTTS", lambda key, voice, **kwargs: tts)
     session = CascadedFallbackSession("d", "o", "c", "v", system_prompt="p")
     await session.__aenter__()
     return session

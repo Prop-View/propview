@@ -96,7 +96,7 @@ export default function Calls() {
                 {calls.map((call) => (
                   <tr key={call.call_id || call.id} className="border-b border-border-light hover:bg-bg-hover transition-colors">
                     <td className="px-5 py-3.5">
-                      <Link to={`/calls/${call.call_id}`} className="hover:text-accent">
+                      <Link viewTransition to={`/calls/${call.call_id}`} className="hover:text-accent">
                         <div className="flex items-center gap-2.5">
                           <div className="w-8 h-8 rounded-full bg-border-light flex items-center justify-center">
                             <Phone size={14} className="text-text-muted" />

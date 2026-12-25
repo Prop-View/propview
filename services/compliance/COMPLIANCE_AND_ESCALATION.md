@@ -162,9 +162,11 @@ other two are explicitly not built, not silently assumed-covered:
 | **India** | DPDP Act 2023 & TRAI DND | Scrub against National DND registry before dialing | **Not built** — again, only relevant once outbound calling exists |
 | **India** | DPDP Act 2023 | Consent manager, explicit opt-in capture | **Not built** — no consent-capture flow anywhere in this codebase |
 | **India** | DPDP Act 2023 | Local data residency (store Indian citizen data in-region) | **Not built** — `db/migrations/` has no region-aware storage; one Postgres instance, wherever it's deployed |
-| **UAE** | PDPL (Law 45/2021) | Explicit consent for recording/processing | **Not built** |
+| **UAE** | PDPL (Law 45/2021) | Explicit consent for recording/processing | **Partial** — a recorded notice plays in Arabic and English and is logged in `consent_records` (§4a). That is notice, with consent implied by staying on the line; whether it meets the "explicit" standard needs a UAE lawyer |
 | **UAE** | TDRA | Licensed SIP trunking (e&/du) | **Not built** — `infra/telephony/` provisions Twilio only |
 | **UAE** | PDPL | Cross-border data transfer restrictions | **Not built** |
+
+See §4a for what Arabic/UAE support does and does not cover.
 
 **Why the gap is real, not an oversight**: the Sprint Plan's own section
 10 ("Critical Technical Clarification Questions") asks which geography
@@ -208,6 +210,41 @@ masked text. `event_type` values added: `pci_card_number`,
 `test_pan_detection.py` 16, `test_injection_guardrail.py` 51,
 `test_output_guardrail.py` 25 new); orchestrator wiring
 `tests/test_caller_guardrails.py` 9/9 against real Postgres.
+
+## 4a. Arabic and the UAE (2026-12-17)
+
+Two tenant settings (migration `023`): `call_language` (`en`, or `ar` for
+Arabic plus English) and `market` (`US` or `AE`). Defaults keep every
+existing tenant on English/US.
+
+**Covered.** Guardrails run on Arabic as well as English: request for a
+person, prompt injection, card numbers (Arabic-Indic digits and spoken
+digit words), recording objections, denial of being an AI, prohibited
+claims, and questions about who lives in an area. In the `AE` market the
+refusal to those questions no longer cites US fair housing law. "Can
+foreigners buy here?" and "are bachelors allowed?" are deliberately not
+treated as steering: they are ordinary ownership and tenancy questions.
+PII masking adds Emirates ID.
+
+**Not covered, and not safe to assume:**
+- The Arabic text (notice, announcements, SMS) and patterns were written by
+  a developer. No native speaker or UAE lawyer has reviewed them.
+- Arabic names are masked only where introduced ("my name is ...", "Mr
+  ..."). spaCy has no Arabic model, and the English one tagged ordinary
+  Arabic words as people, so its output on Arabic script is discarded.
+- Regulation: TDRA-licensed trunking, PDPL cross-border transfer and data
+  location are not built. Cabinet Resolution 56/2024 has recording-notice
+  rules for telemarketing calls; whether it reaches inbound calls, and what
+  RERA requires when advertising a listing by phone, were not established.
+- UAE numbers: Twilio's guidelines describe UAE geographic numbers as
+  inbound only, which may also block transfers to a broker. Untested.
+
+**UAE launch research and build, 2026-12-20:** see
+`docs/uae/UAE_LAUNCH.md`. It covers sourced answers to the 17 launch
+questions, off-plan projects, the ORN on messages, WhatsApp templates,
+one-way-safe UAE SMS wording, the 09:00-18:00 marketing window, and
+spoken marketing consent. Recording consent is still notice-based; making
+it affirmative is a decision for counsel (that document, B5).
 
 ## 5. Escalation workflows
 
@@ -254,6 +291,16 @@ beyond the swap/transfer call itself.
 - [x] Human escalation workflow documented and implemented (PROP-503/504).
 - [x] Engine-level fallback escalation documented and implemented
       (PROP-501/502).
+- [x] Arabic guardrails, Arabic PII masking and the Arabic/English opening
+      notice — unit-tested 2026-12-17 (§4a).
+- [ ] Arabic wording and guardrail patterns reviewed by a native Gulf
+      Arabic speaker, and the notice by a UAE lawyer (§4a).
+- [ ] Arabic names masked when the speaker does not introduce them (§4a).
+- [x] UAE follow-ups: marketing consent captured by voice, nurture only
+      09:00-18:00 Dubai, no "reply" wording on one-way UAE SMS — tested
+      2026-12-20 against real Postgres, Twilio mocked (docs/uae/UAE_LAUNCH.md).
+- [ ] Affirmative (not notice-only) recording consent on UAE calls, and the
+      DIFC Regulation 10 notice for DIFC brokerages (docs/uae/UAE_LAUNCH.md).
 - [ ] India (DPDP/TRAI) and UAE (PDPL/TDRA) compliance — not built,
       pending a launch-region decision this codebase's history doesn't
       contain.

@@ -1,0 +1,86 @@
+/*
+ * Page transitions, via the browser's View Transitions API.
+ *
+ * Links and navigate() calls opt in with React Router's `viewTransition`
+ * flag (see App.jsx). Browsers without the API just switch pages instantly.
+ *
+ * Two moods:
+ *   - Between areas (landing, sign-in pages, dashboard): the new page sweeps
+ *     up over the old one like a curtain while the old one sinks back.
+ *   - Inside the dashboard: the sidebar holds still and only the content
+ *     area lifts out and settles back in.
+ */
+
+.pv-vt-sidebar { view-transition-name: pv-sidebar; }
+.pv-vt-main { view-transition-name: pv-main; }
+
+@media (prefers-reduced-motion: no-preference) {
+  /* ── Between areas: curtain sweep ── */
+  ::view-transition-old(root) {
+    animation: pv-vt-recede 760ms cubic-bezier(0.65, 0, 0.25, 1) both;
+  }
+  ::view-transition-new(root) {
+    animation: pv-vt-sweep 760ms cubic-bezier(0.65, 0, 0.25, 1) both;
+  }
+
+  /* When the dashboard appears or disappears as a whole (signing in), its
+     named parts must move with the curtain rather than pop in on top of it. */
+  ::view-transition-new(pv-sidebar):only-child,
+  ::view-transition-new(pv-main):only-child {
+    animation: pv-vt-sweep 760ms cubic-bezier(0.65, 0, 0.25, 1) both;
+  }
+  ::view-transition-old(pv-sidebar):only-child,
+  ::view-transition-old(pv-main):only-child {
+    animation: pv-vt-recede 760ms cubic-bezier(0.65, 0, 0.25, 1) both;
+  }
+
+  /* ── Inside the dashboard: content lift ── */
+  /* Everything outside the content area (header, background) stays put. */
+  html[data-vt='inner']::view-transition-old(root),
+  html[data-vt='inner']::view-transition-new(root) {
+    animation: none;
+  }
+  ::view-transition-old(pv-main) {
+    animation: pv-vt-lift-out 200ms cubic-bezier(0.4, 0, 1, 1) both;
+  }
+  ::view-transition-new(pv-main) {
+    animation: pv-vt-lift-in 440ms cubic-bezier(0.2, 0.8, 0.2, 1) 120ms both;
+  }
+  ::view-transition-group(pv-main) {
+    animation-duration: 560ms;
+  }
+  /* The sidebar is the same on both sides: no motion at all. */
+  ::view-transition-group(pv-sidebar),
+  ::view-transition-old(pv-sidebar),
+  ::view-transition-new(pv-sidebar) {
+    animation: none;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  ::view-transition-group(*),
+  ::view-transition-old(*),
+  ::view-transition-new(*) {
+    animation: none !important;
+  }
+}
+
+@keyframes pv-vt-sweep {
+  from { clip-path: inset(100% 0 0 0 round 28px 28px 0 0); }
+  to { clip-path: inset(0 0 0 0 round 0); }
+}
+
+@keyframes pv-vt-recede {
+  to {
+    transform: translateY(-4%) scale(0.96);
+    filter: brightness(0.45) blur(3px);
+  }
+}
+
+@keyframes pv-vt-lift-out {
+  to { opacity: 0; transform: translateY(-10px); }
+}
+
+@keyframes pv-vt-lift-in {
+  from { opacity: 0; transform: translateY(16px); filter: blur(4px); }
+}

@@ -126,7 +126,14 @@ CARTESIA_VOICE_ID = os.environ.get("CARTESIA_VOICE_ID")
 FALLBACK_LATENCY_THRESHOLD_MS = float(os.environ.get("FALLBACK_LATENCY_THRESHOLD_MS", "1200"))
 
 
-def _build_fallback_session_factory(agency_name: str, greeting: str, time_zone: str):
+def _build_fallback_session_factory(
+    agency_name: str,
+    greeting: str,
+    time_zone: str,
+    call_language: str = "en",
+    market: str = "US",
+    brokerage_licence_number: str | None = None,
+):
     """None if the fallback isn't fully configured. Deliberately imports
     CascadedFallbackSession lazily, inside here -- so a deployment that
     never sets these env vars doesn't need deepgram-sdk/openai/cartesia
@@ -148,7 +155,15 @@ def _build_fallback_session_factory(agency_name: str, greeting: str, time_zone: 
             openai_api_key=OPENAI_API_KEY,
             cartesia_api_key=CARTESIA_API_KEY,
             cartesia_voice_id=CARTESIA_VOICE_ID,
-            system_prompt=build_system_prompt(agency_name, greeting=greeting, time_zone=time_zone),
+            system_prompt=build_system_prompt(
+                agency_name,
+                greeting=greeting,
+                time_zone=time_zone,
+                call_language=call_language,
+                market=market,
+                brokerage_licence_number=brokerage_licence_number,
+            ),
+            language=call_language,
         )
         await session.__aenter__()
         return session
@@ -221,7 +236,9 @@ async def _run_orchestrator_on_room(room: rtc.Room, tenant_id: str) -> None:
         disabled, reason = await kill_switch_check()
         if disabled:
             tenant_settings = await get_tenant_call_settings(tenant_id, DATABASE_URL)
-            await handle_disabled_call(room, tenant_id, tenant_settings.broker_transfer_number, reason)
+            await handle_disabled_call(
+                room, tenant_id, tenant_settings.broker_transfer_number, reason, tenant_settings.call_language
+            )
             return
         await _run_enabled_call(room, tenant_id, call_ended, kill_switch_check)
     finally:
@@ -229,7 +246,7 @@ async def _run_orchestrator_on_room(room: rtc.Room, tenant_id: str) -> None:
 
 
 async def handle_disabled_call(
-    room: rtc.Room, tenant_id: str, broker_phone_number: str | None, reason: str
+    room: rtc.Room, tenant_id: str, broker_phone_number: str | None, reason: str, call_language: str = "en"
 ) -> None:
     """PV-DISC-04 at dispatch: the AI is off for this tenant (or
     globally). Play the fixed notice, then a person if the tenant has a
@@ -249,9 +266,12 @@ async def handle_disabled_call(
         await room.local_participant.publish_track(
             track, rtc.TrackPublishOptions(source=rtc.TrackSource.SOURCE_MICROPHONE)
         )
-        pcm = system_clips.load_clip_pcm(clip.path)
-        if pcm is not None:
+        # The caller has not spoken, so an Arabic line hears both languages.
+        clips = [system_clips.localized(clip, "ar"), clip] if call_language == "ar" else [clip]
+        recordings = [pcm for item in clips if (pcm := system_clips.load_clip_pcm(item.path)) is not None]
+        for pcm in recordings:
             await system_clips.play_pcm(source, pcm)
+        if recordings:
             await system_clips.wait_for_playout(source)
         if transfer:
             try:
@@ -269,7 +289,6 @@ async def _run_enabled_call(room: rtc.Room, tenant_id: str, call_ended: asyncio.
     conversation_context = ConversationContextStore(redis_url=REDIS_URL)
     tool_client = ToolRouterClient(base_url=TOOL_ROUTER_URL, tenant_id=tenant_id, call_id=room.name)
     remote_tools = await tool_client.fetch_gemini_tools()
-    gemini_tools = build_gemini_tools(remote_tools)
 
     # PROP-602/docs/AGENCY_ONBOARDING.md Stage 2b: per-tenant branding
     # (tenant_settings.agency_name) takes priority over the process-level
@@ -278,6 +297,7 @@ async def _run_enabled_call(room: rtc.Room, tenant_id: str, call_ended: asyncio.
     # it's ever switched to mid-call) speaks under the same agency name as
     # the primary one, not a stale env-var default.
     tenant_settings = await get_tenant_call_settings(tenant_id, DATABASE_URL)
+    gemini_tools = build_gemini_tools(remote_tools, tenant_settings.market)
     agency_name = tenant_settings.agency_name
 
     lk_api = (
@@ -286,7 +306,12 @@ async def _run_enabled_call(room: rtc.Room, tenant_id: str, call_ended: asyncio.
         else None
     )
     fallback_session_factory = _build_fallback_session_factory(
-        agency_name, tenant_settings.greeting, tenant_settings.time_zone
+        agency_name,
+        tenant_settings.greeting,
+        tenant_settings.time_zone,
+        tenant_settings.call_language,
+        tenant_settings.market,
+        tenant_settings.brokerage_licence_number,
     )
     health_monitor = HealthMonitor(latency_threshold_ms=FALLBACK_LATENCY_THRESHOLD_MS) if fallback_session_factory else None
 
@@ -295,12 +320,21 @@ async def _run_enabled_call(room: rtc.Room, tenant_id: str, call_ended: asyncio.
     # half an hour" instead of guessing (it guessed six hours wrong
     # on the 2026-12-08 test call).
     system_instruction = build_system_prompt(
-        agency_name, greeting=tenant_settings.greeting, time_zone=tenant_settings.time_zone
+        agency_name,
+        greeting=tenant_settings.greeting,
+        time_zone=tenant_settings.time_zone,
+        call_language=tenant_settings.call_language,
+        market=tenant_settings.market,
+        brokerage_licence_number=tenant_settings.brokerage_licence_number,
     )
     async with _create_gemini_session(
         system_instruction=system_instruction,
         tools=gemini_tools,
         voice_name=tenant_settings.voice_name,
+        # A language code pins one language, and an Arabic call needs two.
+        # "" leaves it unset; the prompt names the two allowed. None keeps
+        # the client's own default (en-US).
+        language_code="" if tenant_settings.call_language == "ar" else None,
     ) as gemini_session:
         # One detector per call -- its VADIterator carries hysteresis state
         # across audio windows, so it must not be shared between calls.
@@ -332,6 +366,8 @@ async def _run_enabled_call(room: rtc.Room, tenant_id: str, call_ended: asyncio.
             idle_end_after_prompt_seconds=IDLE_END_AFTER_PROMPT_SECONDS,
             injection_escalate_after=INJECTION_ESCALATE_AFTER,
             system_prompt_text=system_instruction,
+            call_language=tenant_settings.call_language,
+            market=tenant_settings.market,
             backchannel_delay_seconds=BACKCHANNEL_DELAY_SECONDS,
             ack_delay_seconds=ACK_FILLER_DELAY_SECONDS,
             # "off" = a delay no tool call reaches (the player is cancelled when the call returns).

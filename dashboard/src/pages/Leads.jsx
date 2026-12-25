@@ -6,20 +6,18 @@ import EmptyState from '../components/EmptyState'
 import ErrorState from '../components/ErrorState'
 import Loading from '../components/Loading'
 import useApi from '../hooks/useApi'
+import { formatMoney, useCurrency } from '../money'
 
-function formatBudget(min, max) {
+function formatBudget(min, max, currency) {
   if (!min && !max) return '—'
-  const fmt = (n) => {
-    if (n >= 1_000_000) return `$${(n / 1_000_000).toFixed(1)}M`
-    if (n >= 1_000) return `$${(n / 1_000).toFixed(0)}K`
-    return `$${n}`
-  }
+  const fmt = (n) => formatMoney(n, currency)
   if (min && max) return `${fmt(min)}–${fmt(max)}`
   if (min) return `${fmt(min)}+`
   return `Up to ${fmt(max)}`
 }
 
 export default function Leads() {
+  const currency = useCurrency()
   const [search, setSearch] = useState('')
   const [priorityFilter, setPriorityFilter] = useState('all')
   const [updates, setUpdates] = useState({})
@@ -135,7 +133,7 @@ export default function Leads() {
                   </div>
                   <div className="space-y-0.5">
                     <div className="text-text-muted text-[10px] uppercase tracking-wide">Budget</div>
-                    <div className="text-text-secondary font-medium">{formatBudget(lead.budget_min, lead.budget_max)}</div>
+                    <div className="text-text-secondary font-medium">{formatBudget(lead.budget_min, lead.budget_max, currency)}</div>
                   </div>
                   <div className="space-y-0.5">
                     <div className="text-text-muted text-[10px] uppercase tracking-wide">Timeline</div>

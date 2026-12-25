@@ -93,7 +93,7 @@ export function Login({ onLogin }) {
         : await api.login(tenantSlug.trim(), email, password)
       setAuth(tenantSlug.trim(), result.access_token, result.user, result.expires_at)
       onLogin({ mfaEnrollmentRequired: Boolean(result.mfa_enrollment_required) })
-      navigate('/', { replace: true })
+      navigate('/', { replace: true, viewTransition: true })
     } catch (requestError) {
       setCode('')
       if (requestError.detail === 'mfa_required') setNeedsCode(true)
@@ -135,8 +135,8 @@ export function Login({ onLogin }) {
         <Field label="Password" type="password" value={password} onChange={setPassword} autoComplete="current-password" />
         <SubmitButton loading={loading}>Sign In</SubmitButton>
         <div className="flex justify-between text-[12px]">
-          <Link className="text-accent hover:underline" to="/forgot-password">Forgot password?</Link>
-          <Link className="text-accent hover:underline" to="/signup">Create an agency account</Link>
+          <Link viewTransition className="text-accent hover:underline" to="/forgot-password">Forgot password?</Link>
+          <Link viewTransition className="text-accent hover:underline" to="/signup">Create an agency account</Link>
         </div>
       </AccountForm>
     </AccountFrame>
@@ -184,9 +184,9 @@ export function Signup() {
         <Field label="Password (at least 12 characters)" type="password" value={form.password} onChange={(value) => update('password', value)} autoComplete="new-password" />
         <SubmitButton loading={loading}>Create Account</SubmitButton>
         <p className="text-[12px] text-text-muted text-center">
-          Already registered? <Link className="text-accent hover:underline" to="/login">Sign in</Link>
+          Already registered? <Link viewTransition className="text-accent hover:underline" to="/login">Sign in</Link>
         </p>
-        {success && <button type="button" className="w-full text-[12px] text-accent hover:underline" onClick={() => navigate('/login')}>Return to sign in</button>}
+        {success && <button type="button" className="w-full text-[12px] text-accent hover:underline" onClick={() => navigate('/login', { viewTransition: true })}>Return to sign in</button>}
       </AccountForm>
     </AccountFrame>
   )
@@ -242,7 +242,7 @@ export function VerifyEmail() {
           </>
         )}
         {!token && <Field label="Agency slug" value={tenant} onChange={setTenant} />}
-        <Link className="block text-center text-[12px] text-accent hover:underline" to="/login">Back to sign in</Link>
+        <Link viewTransition className="block text-center text-[12px] text-accent hover:underline" to="/login">Back to sign in</Link>
       </AccountForm>
     </AccountFrame>
   )
@@ -282,7 +282,7 @@ function TenantTokenPasswordPage({ invitation = false }) {
         <Field label="New password (at least 12 characters)" type="password" value={password} onChange={setPassword} autoComplete="new-password" />
         <Field label="Confirm password" type="password" value={confirmation} onChange={setConfirmation} autoComplete="new-password" />
         <SubmitButton loading={loading}>{invitation ? 'Accept Invitation' : 'Reset Password'}</SubmitButton>
-        <Link className="block text-center text-[12px] text-accent hover:underline" to="/login">Back to sign in</Link>
+        <Link viewTransition className="block text-center text-[12px] text-accent hover:underline" to="/login">Back to sign in</Link>
       </AccountForm>
     </AccountFrame>
   )
@@ -323,7 +323,7 @@ export function ForgotPassword() {
         <Field label="Agency slug" value={tenantSlug} onChange={setTenantSlug} autoComplete="organization" />
         <Field label="Email" type="email" value={email} onChange={setEmail} autoComplete="email" />
         <SubmitButton loading={loading}>Send Reset Link</SubmitButton>
-        <Link className="block text-center text-[12px] text-accent hover:underline" to="/login">Back to sign in</Link>
+        <Link viewTransition className="block text-center text-[12px] text-accent hover:underline" to="/login">Back to sign in</Link>
       </AccountForm>
     </AccountFrame>
   )

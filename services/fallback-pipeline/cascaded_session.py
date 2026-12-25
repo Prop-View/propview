@@ -66,10 +66,11 @@ class CascadedFallbackSession:
         cartesia_api_key: str,
         cartesia_voice_id: str,
         system_prompt: str,
+        language: str = "en",
     ):
-        self._stt = DeepgramStreamingSTT(deepgram_api_key)
+        self._stt = DeepgramStreamingSTT(deepgram_api_key, language=language)
         self._llm = FallbackLLM(openai_api_key)
-        self._tts = CartesiaTTS(cartesia_api_key, cartesia_voice_id)
+        self._tts = CartesiaTTS(cartesia_api_key, cartesia_voice_id, language=language)
         self._system_prompt = system_prompt
         self._conversation_history: list[dict[str, str]] = []
         self._event_queue: asyncio.Queue = asyncio.Queue()

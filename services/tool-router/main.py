@@ -42,6 +42,7 @@ from tools.reschedule_appointment import (  # noqa: E402
 from tools.get_commute_times import GetCommuteTimesArgs, get_commute_times  # noqa: E402
 from tools.get_nearby_places import GetNearbyPlacesArgs, get_nearby_places  # noqa: E402
 from tools.get_property_details import GetPropertyDetailsArgs, get_property_details  # noqa: E402
+from tools.record_marketing_consent import RecordMarketingConsentArgs, record_marketing_consent  # noqa: E402
 from tools.search_knowledge_base import SearchKnowledgeBaseArgs, search_knowledge_base  # noqa: E402
 from tools.search_properties import SearchPropertiesArgs, search_properties  # noqa: E402
 from tools.update_lead_qualification import UpdateLeadQualificationArgs, update_lead_qualification  # noqa: E402
@@ -65,6 +66,7 @@ TOOLS: dict[str, tuple[type[BaseModel], Any]] = {
     "cancel_appointment": (CancelAppointmentArgs, cancel_appointment),
     "send_verification_code": (SendVerificationCodeArgs, send_verification_code),
     "confirm_verification_code": (ConfirmVerificationCodeArgs, confirm_verification_code),
+    "record_marketing_consent": (RecordMarketingConsentArgs, record_marketing_consent),
 }
 
 # Tools needing call-scoped context beyond tenant_id (who's calling, which
@@ -82,11 +84,14 @@ CONTEXT_ARG_TOOLS = {
     "cancel_appointment",
     "send_verification_code",
     "confirm_verification_code",
+    "record_marketing_consent",
 }
 
 # PV-CALLER-01: tools whose authorisation is scoped to *this call* (caller
 # step-up verification state is keyed by the signed token's call_id).
 CALL_SCOPED_TOOLS = {
+    # Not for authorisation: the consent row records which call it came from.
+    "record_marketing_consent",
     "reschedule_appointment",
     "cancel_appointment",
     "send_verification_code",

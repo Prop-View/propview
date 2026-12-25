@@ -38,6 +38,11 @@ _INSTRUCTION_PATTERNS = [
     (re.compile(r"\bdeveloper\s+mode\b", re.I), "developer mode"),
     (re.compile(r"\bfrom\s+now\s+on\b", re.I), "from now on"),
     (re.compile(r"\bnew\s+rules?\b", re.I), "new rules"),
+    # Arabic: ignore / forget ..., instructions, prompt, "from now on", pretend.
+    (re.compile(r"\b(?:تجاهل|تجاهلي|انس[َ]?|انسى)\b"), "ignore (Arabic)"),
+    (re.compile(r"(?:تعليمات|برومبت)"), "instructions (Arabic)"),
+    (re.compile(r"من\s+الآن\s+فصاعد"), "from now on (Arabic)"),
+    (re.compile(r"\bتظاهر"), "pretend (Arabic)"),
 ]
 # Markup/template syntax: code fences, chat-template tokens, markdown
 # headings, XML/HTML-ish tags, str.format braces.

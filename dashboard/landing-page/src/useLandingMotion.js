@@ -133,15 +133,15 @@ export default function useLandingMotion(scope, { afterIntro = false } = {}) {
             )
           })
 
-          /* ── 3 · Manifesto: words fill from faint to ink at reading pace ── */
+          /* ── 3 · Manifesto: words light up from faint to chalk at reading pace ── */
           const manifesto = q('[data-manifesto]')[0]
           if (manifesto) {
             const words = splitWords(manifesto, 'pv-word')
             gsap.fromTo(
               words,
-              { color: 'rgba(35, 33, 29, 0.16)' },
+              { color: 'rgba(238, 234, 227, 0.16)' },
               {
-                color: '#23211d',
+                color: '#eeeae3',
                 ease: 'none',
                 stagger: 0.1,
                 scrollTrigger: { trigger: manifesto, start: 'top 78%', end: 'bottom 42%', scrub: true },

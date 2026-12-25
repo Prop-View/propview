@@ -9,6 +9,7 @@ import {
   Settings,
   Users,
   CreditCard,
+  HardHat,
   X,
 } from 'lucide-react'
 import { useEffect, useState } from 'react'
@@ -20,17 +21,28 @@ const nav = [
   { to: '/calls', icon: Phone, label: 'Calls' },
   { to: '/leads', icon: Users, label: 'Leads' },
   { to: '/properties', icon: Building2, label: 'Properties' },
+  { to: '/projects', icon: HardHat, label: 'Off-plan projects' },
   { to: '/appointments', icon: Calendar, label: 'Appointments' },
   { to: '/analytics', icon: BarChart3, label: 'Analytics' },
   { to: '/usage', icon: CreditCard, label: 'Usage & Billing' },
   { to: '/settings', icon: Settings, label: 'Settings' },
 ]
 
+// Once someone clicks inside the dashboard, every page change is an in-app
+// one: mark it so pageTransitions.css animates only the content area, not the
+// whole page. Set on click rather than on mount, so arriving from the sign-in
+// page still gets the full-page transition; cleared when the dashboard closes.
+function markInnerNavigation() {
+  document.documentElement.dataset.vt = 'inner'
+}
+
 export default function Layout({ onLogout }) {
   const [open, setOpen] = useState(false)
   const [branding, setBranding] = useState(null)
   const [health, setHealth] = useState(null)
   const { tenantId } = getAuth()
+
+  useEffect(() => () => delete document.documentElement.dataset.vt, [])
 
   useEffect(() => {
     api.getBranding().then(setBranding).catch(() => {})
@@ -40,7 +52,7 @@ export default function Layout({ onLogout }) {
   const agencyName = branding?.agency_name || tenantId
 
   return (
-    <div className="flex h-screen overflow-hidden">
+    <div className="flex h-screen overflow-hidden" onClickCapture={markInnerNavigation}>
       {open && (
         <div
           className="fixed inset-0 bg-black/40 z-30 lg:hidden"
@@ -50,7 +62,7 @@ export default function Layout({ onLogout }) {
 
       <aside
         className={`
-          fixed lg:static inset-y-0 left-0 z-40 w-[220px] bg-bg-sidebar flex flex-col
+          pv-vt-sidebar fixed lg:static inset-y-0 left-0 z-40 w-[220px] bg-bg-sidebar flex flex-col
           transition-transform duration-200 lg:translate-x-0
           ${open ? 'translate-x-0' : '-translate-x-full'}
         `}
@@ -72,7 +84,7 @@ export default function Layout({ onLogout }) {
 
         <nav className="flex-1 py-3 px-2.5 space-y-0.5 overflow-y-auto">
           {nav.map(({ to, icon: Icon, label }) => (
-            <NavLink
+            <NavLink viewTransition
               key={to}
               to={to}
               end={to === '/'}
@@ -141,7 +153,7 @@ export default function Layout({ onLogout }) {
           </div>
         </header>
 
-        <main className="flex-1 overflow-y-auto p-4 lg:p-6">
+        <main className="pv-vt-main flex-1 overflow-y-auto p-4 lg:p-6">
           <Outlet />
         </main>
       </div>

@@ -57,8 +57,20 @@ sys.path.append(str(Path(__file__).resolve().parent.parent / "scheduling"))
 load_dotenv()
 
 from db import close_pool, tenant_connection  # noqa: E402
-from sms_dispatch import SmsDispatchError, build_no_show_followup, build_nurture_followup, send_sms  # noqa: E402
-from sms_policy import marketing_sms_allowed, transactional_sms_allowed, within_sending_hours  # noqa: E402
+from followup_channel import MessagingConfig, send_follow_up, sender_label  # noqa: E402
+from sms_dispatch import (  # noqa: E402
+    SmsDispatchError,
+    build_no_show_followup,
+    build_nurture_followup,
+    send_sms,
+    send_whatsapp_template,
+)
+from sms_policy import (  # noqa: E402
+    marketing_sms_allowed,
+    transactional_sms_allowed,
+    within_marketing_hours,
+    within_sending_hours,
+)
 from tenant_registry import list_active_tenant_ids  # noqa: E402
 from tenant_settings import get_tenant_call_settings  # noqa: E402
 from usage_metering import record_usage_event  # noqa: E402
@@ -83,6 +95,9 @@ async def _scan_no_shows(
     agency_name: str,
     sms_sender_number: str | None = None,
     time_zone: str = DEFAULT_TIME_ZONE,
+    language: str = "en",
+    market: str = "US",
+    messaging: MessagingConfig | None = None,
 ) -> int:
     """Flips overdue `scheduled` appointments to `no_show` and sends one
     re-contact SMS per appointment.
@@ -134,15 +149,23 @@ async def _scan_no_shows(
                 logger.info("No-show SMS suppressed (contact opted out) for appointment %s", row["appointment_id"])
                 continue
             try:
-                sms_kwargs = {"from_number": sms_sender_number} if sms_sender_number else {}
-                await send_sms(row["phone_number"], build_no_show_followup(agency_name), **sms_kwargs)
+                message = await send_follow_up(
+                    "no_show",
+                    row["phone_number"],
+                    config=messaging or MessagingConfig(sms_sender_number=sms_sender_number),
+                    language=language,
+                    sms_body=build_no_show_followup(agency_name, language, market),
+                    agency_name=agency_name,
+                    sms_fn=send_sms,
+                    whatsapp_fn=send_whatsapp_template,
+                )
             except SmsDispatchError as exc:
                 logger.warning("No-show SMS failed for appointment %s: %s", row["appointment_id"], exc)
                 continue
             await record_usage_event(
                 conn,
                 tenant_id,
-                "sms",
+                message.channel,
                 f"follow-up:no-show:{row['appointment_id']}",
             )
             await conn.execute(
@@ -160,6 +183,9 @@ async def _scan_nurture(
     agency_name: str,
     sms_sender_number: str | None = None,
     time_zone: str = DEFAULT_TIME_ZONE,
+    language: str = "en",
+    market: str = "US",
+    messaging: MessagingConfig | None = None,
 ) -> int:
     """Finds leads with at least one completed call, no appointment ever
     booked (any status -- a lead that booked and then no-showed belongs
@@ -194,7 +220,8 @@ async def _scan_nurture(
             tenant_id,
             NURTURE_DELAY_DAYS,
         )
-        in_hours = within_sending_hours(_now(), time_zone)
+        # Marketing: in the UAE, 09:00-18:00 (sms_policy.within_marketing_hours).
+        in_hours = within_marketing_hours(_now(), time_zone, market)
         for row in rows:
             if not await marketing_sms_allowed(conn, tenant_id, row["contact_id"]):
                 logger.info("Nurture SMS not sent (no marketing consent) for lead %s", row["lead_id"])
@@ -203,15 +230,23 @@ async def _scan_nurture(
                 logger.info("Nurture SMS deferred (quiet hours) for lead %s", row["lead_id"])
                 continue
             try:
-                sms_kwargs = {"from_number": sms_sender_number} if sms_sender_number else {}
-                await send_sms(row["phone_number"], build_nurture_followup(agency_name), **sms_kwargs)
+                message = await send_follow_up(
+                    "nurture",
+                    row["phone_number"],
+                    config=messaging or MessagingConfig(sms_sender_number=sms_sender_number),
+                    language=language,
+                    sms_body=build_nurture_followup(agency_name, language, market),
+                    agency_name=agency_name,
+                    sms_fn=send_sms,
+                    whatsapp_fn=send_whatsapp_template,
+                )
             except SmsDispatchError as exc:
                 logger.warning("Nurture SMS failed for lead %s: %s", row["lead_id"], exc)
                 continue
             await record_usage_event(
                 conn,
                 tenant_id,
-                "sms",
+                message.channel,
                 f"follow-up:nurture:{row['lead_id']}",
             )
             await conn.execute(
@@ -231,11 +266,20 @@ async def run_scan() -> dict[str, dict[str, int]]:
     tenant_ids = await list_active_tenant_ids(DATABASE_URL)
     for tenant_id in tenant_ids:
         settings = await get_tenant_call_settings(tenant_id, DATABASE_URL, DEFAULT_AGENCY_NAME)
+        sender = sender_label(settings.agency_name, settings.market, settings.brokerage_licence_number)
+        messaging = MessagingConfig(
+            sms_sender_number=settings.sms_sender_number,
+            whatsapp_sender_number=settings.whatsapp_sender_number,
+            follow_up_channel=settings.follow_up_channel,
+            whatsapp_templates=settings.whatsapp_templates or {},
+        )
         no_show_count = await _scan_no_shows(
-            tenant_id, settings.agency_name, settings.sms_sender_number, settings.time_zone
+            tenant_id, sender, settings.sms_sender_number, settings.time_zone,
+            settings.call_language, settings.market, messaging,
         )
         nurture_count = await _scan_nurture(
-            tenant_id, settings.agency_name, settings.sms_sender_number, settings.time_zone
+            tenant_id, sender, settings.sms_sender_number, settings.time_zone,
+            settings.call_language, settings.market, messaging,
         )
         results[tenant_id] = {"no_show": no_show_count, "nurture": nurture_count}
         logger.info(

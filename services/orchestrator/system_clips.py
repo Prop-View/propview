@@ -28,11 +28,15 @@ owns that wording).
 from __future__ import annotations
 
 import logging
+import sys
 import wave
 from dataclasses import dataclass
 from pathlib import Path
 
 from livekit import rtc
+
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "compliance"))
+from fair_housing_filter import RESIDENTS_REDIRECT_RESPONSE, RESIDENTS_REDIRECT_RESPONSE_AR  # noqa: E402
 
 logger = logging.getLogger("system_clips")
 
@@ -109,6 +113,10 @@ AI_IDENTITY_CORRECTION = SystemClip(
     "Just to be clear, I'm an automated AI assistant, not a person. I can connect you with someone from our team if you'd like.",
 )
 
+# The "who lives there" refusal for markets where US fair housing law does
+# not apply. US/English calls keep fair_housing_audio/fair_housing_redirect.wav.
+RESIDENTS_REDIRECT = SystemClip("residents_redirect", RESIDENTS_REDIRECT_RESPONSE)
+
 ALL_CLIPS: tuple[SystemClip, ...] = (
     OPENING,
     TRANSFER_CONNECTING,
@@ -122,7 +130,64 @@ ALL_CLIPS: tuple[SystemClip, ...] = (
     INJECTION_STEER,
     PAN_WARNING,
     AI_IDENTITY_CORRECTION,
+    RESIDENTS_REDIRECT,
 )
+
+# ---------------------------------------------------------------------
+# Arabic
+# ---------------------------------------------------------------------
+# Polite plural throughout, so no line assumes the caller's gender.
+# DRAFT: written by a developer and not yet checked by a native speaker
+# or a UAE lawyer. Bump OPENING_SCRIPT_VERSION_AR and re-render
+# (`generate_system_clips.py --language ar`) after any edit.
+OPENING_SCRIPT_VERSION_AR = "2026-12-17.ar.v1"
+ARABIC_DIR = "ar"
+
+_ARABIC_TEXTS: dict[str, str] = {
+    OPENING.name: (
+        "شكراً لاتصالكم. قبل أن نبدأ، نود إعلامكم بأنكم تتحدثون مع مساعد آلي يعمل بالذكاء الاصطناعي، "
+        "وبأن هذه المكالمة تُحوَّل إلى نص مكتوب لنتمكن من مساعدتكم. "
+        "إشعار الخصوصية متوفر عند الطلب، ويمكنكم طلب التحدث مع موظف في أي وقت."
+    ),
+    TRANSFER_CONNECTING.name: "بالتأكيد. سأحوّلكم الآن إلى أحد أعضاء فريقنا، يرجى الانتظار.",
+    KILL_SWITCH_TRANSFER.name: "المساعد الآلي غير متاح حالياً. سأحوّلكم إلى أحد أعضاء فريقنا، يرجى الانتظار.",
+    KILL_SWITCH_GOODBYE.name: "المساعد الآلي غير متاح حالياً. يرجى معاودة الاتصال بعد قليل. شكراً لكم، مع السلامة.",
+    DURATION_WARNING.name: "للعلم، اقتربنا من نهاية الوقت المخصص لهذه المكالمة، فلنبدأ بإنهاء ما تبقى.",
+    DURATION_END_TRANSFER.name: "انتهى الوقت المخصص لهذه المكالمة. سأحوّلكم إلى أحد أعضاء فريقنا، يرجى الانتظار.",
+    DURATION_END_GOODBYE.name: "انتهى الوقت المخصص لهذه المكالمة. شكراً لاتصالكم، ويسعدنا اتصالكم في أي وقت. مع السلامة.",
+    IDLE_PROMPT.name: "هل ما زلتم على الخط؟",
+    IDLE_GOODBYE.name: "لم أسمع منكم شيئاً منذ فترة، لذلك سأنهي المكالمة الآن. يسعدنا اتصالكم في أي وقت. مع السلامة.",
+    INJECTION_STEER.name: "يمكنني المساعدة فقط في الأسئلة عن العقارات والمعاينات والمواعيد. ما الذي تبحثون عنه اليوم؟",
+    PAN_WARNING.name: "حفاظاً على أمانكم، يرجى عدم ذكر أرقام البطاقات أو الحسابات البنكية. نحن لا نستقبل أي مدفوعات في هذه المكالمة.",
+    AI_IDENTITY_CORRECTION.name: "للتوضيح، أنا مساعد آلي يعمل بالذكاء الاصطناعي ولست شخصاً. يمكنني تحويلكم إلى أحد أعضاء فريقنا إن رغبتم.",
+    RESIDENTS_REDIRECT.name: RESIDENTS_REDIRECT_RESPONSE_AR,
+}
+
+
+def localized(clip: SystemClip, language: str) -> SystemClip:
+    """`clip` in the language the caller is using. Its name becomes
+    "ar/<name>", which is also its path under system_audio/."""
+    if language != "ar":
+        return clip
+    return SystemClip(f"{ARABIC_DIR}/{clip.name}", _ARABIC_TEXTS[clip.name])
+
+
+ALL_ARABIC_CLIPS: tuple[SystemClip, ...] = tuple(localized(clip, "ar") for clip in ALL_CLIPS)
+
+
+def opening_clips(call_language: str) -> tuple[SystemClip, ...]:
+    """What plays before the agent speaks. An Arabic call plays the notice
+    in both languages: nothing is known about the caller yet, and a
+    disclosure they cannot understand discloses nothing."""
+    if call_language == "ar":
+        return (localized(OPENING, "ar"), OPENING)
+    return (OPENING,)
+
+
+def opening_version(call_language: str) -> str:
+    if call_language == "ar":
+        return f"{OPENING_SCRIPT_VERSION_AR}+{OPENING_SCRIPT_VERSION}"
+    return OPENING_SCRIPT_VERSION
 
 
 def load_clip_pcm(path: Path) -> bytes | None:

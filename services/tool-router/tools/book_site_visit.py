@@ -24,7 +24,8 @@ from tools._tenant_settings import get_tenant_operational_settings
 sys.path.append(str(Path(__file__).resolve().parent.parent.parent / "scheduling"))  # append, not insert(0) -- see _calendar_context.py
 from calendar_client import TimeSlot, parse_iso_datetime  # noqa: E402
 from redis_lock import SlotLock, slot_lock_key  # noqa: E402
-from sms_dispatch import SmsDispatchError, build_appointment_confirmation, send_sms  # noqa: E402
+from followup_channel import MessagingConfig, send_follow_up, sender_label  # noqa: E402
+from sms_dispatch import SmsDispatchError, build_visit_confirmation, send_sms, send_whatsapp_template  # noqa: E402
 from sms_policy import transactional_sms_allowed  # noqa: E402
 from usage_metering import record_usage_event  # noqa: E402
 
@@ -169,26 +170,33 @@ async def book_site_visit(
     try:
         if opted_out:
             raise SmsDispatchError("contact has opted out of SMS")
-        address = f"property #{args.property_id}" if args.property_id else "the property"
-        # No-leading-zero day/hour (%-d/%-I) are a glibc strftime extension --
-        # they raise ValueError("Invalid format string") on Windows, which
-        # main.py's broad `except ValueError` then reports as a misleading
-        # 422 on every booking. Built manually instead so this works
-        # identically on every platform. Found by actually running the
-        # booking test suite on Windows, not assumed.
-        hour_12 = slot.start.strftime("%I:%M %p").lstrip("0")
-        formatted_time = f"{slot.start.strftime('%A, %B')} {slot.start.day} at {hour_12}"
-        body = build_appointment_confirmation(address, formatted_time, agency_name=settings.agency_name)
-        message_sid = await send_sms(
+        sender = sender_label(settings.agency_name, settings.market, settings.brokerage_licence_number)
+        body = build_visit_confirmation(
+            slot.start, args.property_id, sender, language=settings.call_language, market=settings.market
+        )
+        # Migration 025: a WhatsApp template when the agency has one,
+        # otherwise SMS exactly as before.
+        sent = await send_follow_up(
+            "visit_confirmation",
             caller_phone_number,
-            body,
-            from_number=settings.sms_sender_number,
+            config=MessagingConfig(
+                sms_sender_number=settings.sms_sender_number,
+                whatsapp_sender_number=settings.whatsapp_sender_number,
+                follow_up_channel=settings.follow_up_channel,
+                whatsapp_templates=settings.whatsapp_templates or {},
+            ),
+            language=settings.call_language,
+            sms_body=body,
+            agency_name=sender,
+            visit_time=slot.start,
+            sms_fn=send_sms,
+            whatsapp_fn=send_whatsapp_template,
         )
         await record_usage_event(
             connection,
             tenant_id,
-            "sms",
-            message_sid,
+            sent.channel,
+            sent.sid,
             metadata={"purpose": "appointment_confirmation", "appointment_id": appointment_id},
         )
         confirmation_sent = True

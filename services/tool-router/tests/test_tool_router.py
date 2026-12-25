@@ -198,7 +198,7 @@ def test_search_properties_isolated_by_rls_not_just_app_filter(client):
     assert payload["results"] == []
     # The empty-result hint must respect RLS too, or it becomes a side
     # channel leaking one tenant's cities and stock to another.
-    assert payload["available_inventory"] == {"property_types": [], "cities": []}
+    assert payload["available_inventory"] == {"property_types": [], "cities": [], "completion_statuses": []}
 
 
 def test_unknown_tool_returns_404(client):
@@ -222,6 +222,8 @@ def test_tools_schema_lists_all_tools(client):
         # PV-CALLER-01 step-up verification
         "send_verification_code",
         "confirm_verification_code",
+        # UAE only; the orchestrator drops it from other markets' schema
+        "record_marketing_consent",
     }
 
 

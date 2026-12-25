@@ -225,15 +225,15 @@ export function SceneRoom() {
         <Actor name="caller">
           <Buyer />
         </Actor>
-        <span className="pv-porthole__tag pv-mono">On the line · Meera</span>
+        <span className="pv-porthole__tag pv-meta">Meera, buyer</span>
       </div>
 
       <Actor name="agent" className="pv-float">
         <Agent />
       </Actor>
 
-      <span className="pv-connected pv-mono" data-connected>
-        <span className="pv-pulse" /> Connected · answered first ring
+      <span className="pv-connected pv-meta" data-connected>
+        Answered on the first ring
       </span>
 
       <Bubble who="buyer" id="hello">Hi, I’m interested in a property I saw.</Bubble>
@@ -248,8 +248,8 @@ export function SceneRoom() {
       {/* The brief: answers land here as Lumen organises them */}
       <div className="pv-brief" data-brief>
         <div className="pv-brief__head">
-          <span className="pv-mono">Buyer brief</span>
-          <span className="pv-brief__intent pv-mono">Intent · Buy</span>
+          <span className="pv-meta">Buyer brief</span>
+          <span className="pv-brief__intent pv-meta">Intent · Buy</span>
         </div>
         <ul>
           {BRIEF.map((row) => (
@@ -264,7 +264,7 @@ export function SceneRoom() {
           ))}
         </ul>
         <div className="pv-brief__stamp" data-stamp>
-          <span className="pv-pulse" /> Priority · Hot
+          Priority: hot
         </div>
       </div>
     </div>
@@ -319,7 +319,7 @@ export function SceneDistrict() {
         </g>
         <g data-env="tag">
           <rect x="1310" y="640" width="150" height="34" rx="17" fill={B.chalk} />
-          <text x="1385" y="662" textAnchor="middle" fontFamily="IBM Plex Mono, monospace" fontSize="15" fill={B.midnight}>Gachibowli</text>
+          <text x="1385" y="662" textAnchor="middle" fontFamily="Hanken Grotesk, system-ui, sans-serif" fontWeight="600" fontSize="15" fill={B.midnight}>Gachibowli</text>
         </g>
       </svg>
 
@@ -328,7 +328,7 @@ export function SceneDistrict() {
       </Actor>
 
       <div className="pv-brief pv-brief--mini" data-brief-mini>
-        <span className="pv-mono">Brief</span>
+        <span className="pv-meta">Brief</span>
         <span>Gachibowli · 3 bed · ~₹1.2 Cr · ≤3 mo</span>
       </div>
 
@@ -341,7 +341,7 @@ export function SceneDistrict() {
               <Windows x={28 + i * 6} y={26 - i * 4} cols={3} rows={3} w={7} h={9} gx={6} gy={6} lit={[0, 2, 4, 5, 7]} />
               <rect y="66" width="120" height="4" fill="#2a3858" />
             </svg>
-            <span className="pv-preview__tag pv-mono">Illustrative · Option {m.toUpperCase()}</span>
+            <span className="pv-preview__tag pv-meta">Option {m.toUpperCase()}</span>
             <strong>3 bedrooms · Gachibowli</strong>
             <span className="pv-preview__fit">{['Within budget', 'Within budget · ready to move', 'Within budget'][i]}</span>
           </article>
@@ -404,22 +404,22 @@ export function SceneHandoff() {
       </Actor>
 
       <div className="pv-ticket" data-ticket>
-        <span className="pv-mono">Lead summary</span>
+        <span className="pv-meta">Lead summary</span>
         <strong>Meera · buying · hot</strong>
         <span>Gachibowli · 3 bed · ~₹1.2 Cr · within 3 months · likes Option B</span>
       </div>
 
       <div className="pv-visit" data-visit>
-        <span className="pv-mono">Site visit booked</span>
+        <span className="pv-meta">Site visit booked</span>
         <strong>Saturday · 10:00</strong>
         <span>Added to the agency calendar · SMS confirmation sent</span>
       </div>
 
       <div className="pv-finale" data-finale>
         <p className="pv-finale__line">
-          Every enquiry understood.
+          Every buyer understood.
           <br />
-          <em>Every opportunity moving forward.</em>
+          <em>Every search made shorter.</em>
         </p>
       </div>
     </div>
