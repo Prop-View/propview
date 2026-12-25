@@ -12,6 +12,7 @@ from pathlib import Path
 
 import asyncpg
 import pytest
+from pydantic import ValidationError
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 sys.path.append(str(Path(__file__).resolve().parents[2] / "scheduling"))
@@ -82,7 +83,7 @@ async def test_refused_outside_the_uae_market():
 
 
 def test_granted_must_be_given_explicitly():
-    with pytest.raises(Exception):
+    with pytest.raises(ValidationError):
         RecordMarketingConsentArgs()
-    with pytest.raises(Exception):
+    with pytest.raises(ValidationError):
         RecordMarketingConsentArgs(granted=True, tenant_id="other")

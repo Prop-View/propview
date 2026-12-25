@@ -23,7 +23,6 @@ said.
 from __future__ import annotations
 
 import json
-from typing import Literal
 
 import asyncpg
 from pydantic import BaseModel, ConfigDict, Field
